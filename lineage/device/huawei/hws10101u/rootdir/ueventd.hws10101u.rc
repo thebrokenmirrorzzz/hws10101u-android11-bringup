@@ -1,0 +1,21 @@
+# hws10101u ueventd 规则
+
+# 3.18 的 binder 只有单个 misc 设备；Android 11 的 servicemanager /
+# hwservicemanager / vold 都以非 root 身份打开，默认 0600 会 EACCES。
+/dev/binder 0666 root root
+
+# 触摸屏（RMI4）
+subsystem input
+    devname uevent_devname
+    mode 0660
+    group input
+
+# 背光
+subsystem backlight
+    mode 0660
+    group system
+
+# 图形
+subsystem graphics
+    mode 0660
+    group graphics

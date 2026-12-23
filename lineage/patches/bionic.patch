@@ -1,0 +1,14 @@
+diff --git a/libc/kernel/uapi/drm/etnaviv_drm.h b/libc/kernel/uapi/drm/etnaviv_drm.h
+index c92d110..30b9ec7 100644
+--- a/libc/kernel/uapi/drm/etnaviv_drm.h
++++ b/libc/kernel/uapi/drm/etnaviv_drm.h
+@@ -114,7 +114,8 @@ struct drm_etnaviv_gem_submit_pmr {
+ #define ETNA_SUBMIT_FENCE_FD_IN 0x0002
+ #define ETNA_SUBMIT_FENCE_FD_OUT 0x0004
+ #define ETNA_SUBMIT_SOFTPIN 0x0008
+-#define ETNA_SUBMIT_FLAGS (ETNA_SUBMIT_NO_IMPLICIT | ETNA_SUBMIT_FENCE_FD_IN | ETNA_SUBMIT_FENCE_FD_OUT | ETNA_SUBMIT_SOFTPIN)
++#define ETNA_SUBMIT_HWS_RESOLVE 0x0010
++#define ETNA_SUBMIT_FLAGS (ETNA_SUBMIT_NO_IMPLICIT | ETNA_SUBMIT_FENCE_FD_IN | ETNA_SUBMIT_FENCE_FD_OUT | ETNA_SUBMIT_SOFTPIN | ETNA_SUBMIT_HWS_RESOLVE)
+ #define ETNA_PIPE_3D 0x00
+ #define ETNA_PIPE_2D 0x01
+ #define ETNA_PIPE_VG 0x02

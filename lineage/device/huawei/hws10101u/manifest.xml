@@ -1,0 +1,2 @@
+<!-- Build baseline: add device HAL declarations only once implemented. -->
+<manifest version="1.0" type="device"/>

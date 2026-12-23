@@ -1,0 +1,6 @@
+service vendor.graphics.mapper-2-0 /vendor/bin/hw/android.hardware.graphics.mapper@2.0-service
+    interface android.hardware.graphics.mapper@2.0::IMapper default
+    class hal
+    user system
+    group graphics
+    onrestart restart surfaceflinger

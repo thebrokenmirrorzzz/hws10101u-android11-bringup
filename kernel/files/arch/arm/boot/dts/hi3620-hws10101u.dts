@@ -1,0 +1,797 @@
+/*
+ * Huawei MediaPad 10 FHD (S10-101u / hws10101u)
+ * SoC: HiSilicon Hi3620 (K3V2), 4 x Cortex-A9
+ *
+ * 这是从厂商 3.0.8 内核的板级文件
+ *   arch/arm/mach-k3v2/board-k3v2oem1.c
+ *   arch/arm/mach-k3v2/include/mach/platform.h
+ * 迁移过来的设备树，遵循主线 hi3620.dtsi 的约定。
+ *
+ * 地址核对（厂商 mach/platform.h 的 REG_BASE_* 与主线 amba
+ * ranges = <0 0xfc000000 0x2000000> 相加后完全一致）：
+ *   UART0  0xFCB00000      -> uart@b00000
+ *   TIMER0 0xFC800000      -> dual_timer@800000
+ *   MMC0   0xFCD03000      -> 待补 (dw_mmc, 对应主线 hisilicon,hi4511-dw-mshc)
+ *   I2C0   0xFCB08000      -> 待补
+ *   WD     0xFCA04000      -> 厂商私有 k3v2_watchdog, 主线无对应驱动
+ *
+ * 内存：厂商 mach/memory.h 定义 PLAT_PHYS_OFFSET = 0x00000000。
+ * 启动日志实测 "Memory: 846MB"，与 1GB 的差额是厂商给
+ * pmem(gpu 87MB / overlay 144MB / gralloc 59MB / codec 27MB) 预留的部分，
+ * 后续用 reserved-memory 节点表达。
+ */
+
+/dts-v1/;
+
+#include "hi3620.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	model = "Huawei MediaPad 10 FHD (S10-101u)";
+	compatible = "hisilicon,hi3620-hws10101u";
+
+	chosen {
+		/*
+		 * 板子上没有把调试串口引出来，这条主要给 earlyprintk 用。
+		 * 真正的调试通道靠 pstore/ramoops（3.18 有，3.0.8 的 apanic
+		 * 因为 splash 分区不存在一直是哑的）。
+		 */
+		bootargs = "console=ttyAMA0,115200n8 cma=160M";
+	};
+
+	memory {
+		device_type = "memory";
+		reg = <0x00000000 0x40000000>;
+	};
+
+	/*
+	 * GPU pmem area.  0x34f00000 and 91389952 (0x5728000) bytes are taken
+	 * from the stock 3.0.8 boot log of this board:
+	 *   pmem allocating 91389952 bytes at (34f00000 physical) for gpu pmem area
+	 * The region covers HIGPU_BUF (36 MiB) + framebuffer (36,864,000) +
+	 * copybit (16 MiB); see k3_hisi_mem.h.  no-map keeps the buddy
+	 * allocator away from the display framebuffer and the GPU buffers.
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		gpu_pmem: gpu-pmem@34f00000 {
+			reg = <0x34f00000 0x5728000>;
+			no-map;
+		};
+
+		/*
+		 * 崩溃日志区（ramoops）。
+		 *
+		 * 位置选在厂商 gralloc pmem 池的最后 1 MiB：
+		 *   厂商 log: camera pmem 4096B @0x3c128000, gralloc pmem
+		 *   61865984B @0x3c129000，因此 gralloc 池是
+		 *   0x3c129000..0x3fc29000，最后 1 MiB 即 0x3fb29000。
+		 * 选这里的原因：
+		 *   1. 3.0.8 内核把它算作 pmem，不属于 System RAM
+		 *      （/proc/iomem: System RAM 止于 0x34dfffff），
+		 *      所以回滚到 Android 后不会被 buddy 分配器重用；
+		 *   2. 它是唯一能通过厂商 /dev/gralloc_pmem 用 mmap 读出来的
+		 *      大块保留内存（/dev/mem 在 3.0.8 上 read() 直接 EFAULT）；
+		 *   3. 放在池尾而不是池头，避开 gralloc 从低地址开始的常规分配。
+		 * 注意：ramoops 数据在 DRAM 里，掉电即丢，必须靠 panic 自动重启
+		 * 或热复位来保留。
+		 */
+		ramoops_mem: ramoops@3fb29000 {
+			reg = <0x3fb29000 0x100000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * 借用 bootloader 点亮的显示通路。
+	 *
+	 * 地址不是推算出来的，是从 EDC0 通道寄存器读出、并用全屏颜色报回
+	 * 屏幕解码确认的：0x38300000。屏幕能显示内核写进去的内容，说明
+	 * EDC 正在扫描这块内存，把它注册成普通 fb 就能立刻得到 fbcon 文本
+	 * 控制台，不必先把 k3 显示驱动调通。
+	 *
+	 * 一帧 1920*1200*4 = 9,216,000；厂商 NUM_FRAME_BUFFERS = 4
+	 * -> 36,864,000 = 0x2328000
+	 */
+	framebuffer@38300000 {
+		/*
+		 * v202: 由 hi3620-edc-fb 接管。与 v199 的区别是**先 clk_prepare_enable
+		 * 再碰寄存器**（原厂 k3_fb.c 每次访问前的必要条件），且时钟拿不到时
+		 * 驱动只注册 fb、绝不读写 EDC，避免再次把总线挂死。
+		 * hwsedcfb.bgr=0/1 可强制颜色序，program_channel=0 只翻页不改寄存器。
+		 */
+		compatible = "hisilicon,hi3620-edc-fb";
+		reg = <0x38300000 0x2328000>;
+		width = <1920>;
+		height = <1200>;
+		stride = <7680>;
+		format = "x8r8g8b8";
+		hisilicon,edc-base = <0xfa202000>;
+		status = "okay";
+	};
+
+	/*
+	 * CMA dma-buf 堆给扫描输出用（hi3620-fbheap.c）。
+	 *
+	 * 0x38300000 那块 36 MiB 是 bootloader 留下的 no-map 保留内存，没有
+	 * struct page，导不出 dma-buf；所以另开一块 CMA，让 GPU 直接渲染到
+	 * EDC 能扫描的连续内存里，fb_post 只改通道地址（零拷贝）。
+	 */
+	hwsfbheap {
+		compatible = "hisilicon,hws-fbheap";
+		status = "okay";
+	};
+
+	/*
+	 * Vivante GC4000，走主线 etnaviv（DRM）而不是厂商 galcore。
+	 *
+	 * 地址与中断取自厂商
+	 * arch/arm/mach-k3v2/include/mach/platform.h：
+	 *   G3D 0xFA000000 / 256 KiB，G2D 0xFA040000 / 256 KiB
+	 *   IRQ_G3D = GIC SPI 32，IRQ_G2D = GIC SPI 33
+	 * 与 stock 内核日志里的 "galcore options"（irqLine=64、
+	 * irqLine2D=65）一致。
+	 *
+	 * etnaviv 只认 "vivante,gc"（etnaviv_drv.c 的 for_each_compatible_node
+	 * 与 etnaviv_gpu_match 都只有这一条），"vivante,gc4000" 放在后面仅作
+	 * 说明。reg 只声明 3D 核的 256 KiB：2D 核在 5.4 主线 etnaviv 里没有
+	 * 支持（gcvCORE_2D 是厂商 galcore 的东西）。
+	 *
+	 * v216 实测身份寄存器：model=0x4000 rev=0x5222 date=0x20111103，
+	 * 与 etnaviv 的 GC4000 表项一致。上电由 hi3620-gpu-power（SCTRL +
+	 * IPPS MCU）+ hi3620-gpu-dcdc（TPS62361B）在 +5 s 完成；etnaviv 的
+	 * bind 不读身份寄存器，第一次 open 才读，所以不依赖 initcall 顺序。
+	 */
+	gpu: gpu@fa000000 {
+		compatible = "vivante,gc", "vivante,gc4000";
+		reg = <0xfa000000 0x40000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 32 4>;
+		/*
+		 * v220：v217/v218 在 logo 挂死的真因不是 GPU，是 DRM 带来的
+		 * CONFIG_DRM_FBDEV_EMULATION=y → select FRAMEBUFFER_CONSOLE，
+		 * 于是 EDC fb 注册时 fbcon 接管控制台并 oops（栈：
+		 * register_framebuffer → do_fbcon_takeover → hide_cursor）。
+		 * v220 已 --disable DRM_FBDEV_EMULATION，本节点恢复 okay。
+		 */
+		status = "okay";
+	};
+
+	/*
+	 * EDC0 只读探针（v201）。
+	 *
+	 * v199 在 probe 阶段直接读写 EDC 寄存器，内核在 init 之前就卡死：
+	 * 原厂驱动每次访问寄存器前都先 clk_enable(edc_clk)
+	 * （drivers/video/k3/k3_fb.c:1015/1102/2258/2700），另有 clk_edc0_rst
+	 * 复位脉冲序列。裸读未开时钟的模块会挂总线。
+	 *
+	 * 这个节点只做只读：驱动在系统起来 180 秒后打开 clk_edc0，打印
+	 * CH1/CH2/DISP 寄存器值，不写任何寄存器、不接管 framebuffer。
+	 */
+	edc0: edc@fa202000 {
+		compatible = "hisilicon,hi3620-edc";
+		reg = <0xfa202000 0x2000>;
+		status = "okay";
+	};
+
+	/*
+	 * GC4000 上电（v209）。
+	 *
+	 * 原厂由 arch/arm/mach-k3v2/regulators_vcc.c 的 "vcc-regulator" 驱动
+	 * 完成，主线时钟/regulator 模型下没有对应物，这里直接复刻
+	 * vcc_g3d_enabled 的序列：EN_REG1 bit0 开时钟 → SCPERRSTEN1(0x08c)
+	 * 拉 core 软复位(bits 0/13/14) → DIS_REG(0xC4) 释放隔离(bit 7) →
+	 * SCPERRSTDIS1(0x090) 解 core 复位 → 再解 intf 复位(bit 1) → 20us。
+	 *
+	 * 之后只读身份寄存器，用 GC4000 的 model 0x4000 / rev 0x5222|0x5245|
+	 * 0x5208 来验证是否真的活着，不写任何别的寄存器。
+	 */
+	gpu_power: gpu-power {
+		compatible = "hisilicon,hi3620-gpu-power";
+		status = "okay";
+	};
+
+	/*
+	 * 显示子系统的 pinctrl 状态容器。
+	 *
+	 * k3 的 FB / 面板驱动是 3.18 里现造的 platform_device（drivers/video/
+	 * fbdev/k3/k3_board.c），没有自己的 DT 节点。这里放一个**不带
+	 * compatible** 的节点（of_platform_populate 不会给它建 device），
+	 * 由 k3_board.c 用 of_find_node_by_path() 挂到面板 platform_device 的
+	 * dev.of_node 上，驱动再用 devm_pinctrl_get()/pinctrl_lookup_state()
+	 * 拿到下面 4 个状态。
+	 *
+	 * LCD 与 PWM 分成两组状态，因为厂商面板代码里 LCD_IOMUX_SET() 与
+	 * PWM_IOMUX_SET() 是分开调用的（k3_fb_panel.c）。
+	 */
+	lcd_display_pmx: display-pmx {
+		pinctrl-names = "lcd_default", "lcd_idle",
+				"pwm_default", "pwm_idle";
+		/* LCD: 厂商 lcd_config[] NORMAL  (mux + IOCFG) */
+		pinctrl-0 = <&lcd_pmx_default &lcd_cfg_default>;
+		/* LCD: 厂商 lcd_config[] LOWPOWER（与 NORMAL 取值相同） */
+		pinctrl-1 = <&lcd_pmx_idle &lcd_cfg_idle>;
+		/* PWM: 厂商 pwm_config_s10[] NORMAL */
+		pinctrl-2 = <&pwm_pmx_default &pwm_cfg_default>;
+		/* PWM: 厂商 pwm_config_s10[] LOWPOWER */
+		pinctrl-3 = <&pwm_pmx_idle &pwm_cfg_idle>;
+
+		/*
+		 * 面板 platform_device 的 dev.of_node 就是本节点（k3_board.c:178），
+		 * regulator_get(&pdev->dev, "lcdio-vcc") 由这条 supply 解析
+		 * （drivers/regulator/core.c:1286-1294 的 DT 查找路径）。
+		 */
+		lcdio-vcc-supply = <&hi6421_vout16>;
+	};
+
+	amba {
+		gpio2: gpio@808000 {
+			status = "okay";
+		};
+		gpio10: gpio@810000 {
+			status = "okay";
+		};
+		gpio18: gpio@818000 {
+			status = "okay";
+		};
+
+		/* sp804 作为时钟源/时钟事件 */
+		dual_timer0: dual_timer@800000 {
+			status = "ok";
+		};
+
+		/* 调试串口 (厂商 REG_BASE_UART0 = 0xFCB00000) */
+		uart0: uart@b00000 {
+			status = "ok";
+		};
+
+		/*
+		 * I2C2：触摸控制器总线（厂商 REG_BASE_I2C2 = 0xFCB0C000）。
+		 * Synaptics RMI4 TM2263-002 @0x70，中断 GPIO19_5（低有效），
+		 * 复位 GPIO19_4，供电使能 GPIO7_5 与 5V boost GPIO0_6。
+		 */
+		i2c2: i2c@b0c000 {
+			compatible = "snps,designware-i2c";
+			reg = <0xb0c000 0x1000>;
+			interrupts = <0 62 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c2_pmx_default &i2c2_cfg_default>;
+			/*
+			 * 厂商 I2C2 补偿：SDA 采样延迟 300 ns（PCTRL+0x0C）、
+			 * 用 GPIO63/64 打 9 个时钟释放总线、SCTRL bit28 复位控制器。
+			 * 缺这些时 DesignWare 会 lost arbitration 或 -EREMOTEIO。
+			 */
+			hisilicon,pctrl-sda-delay = <0x00100010>;
+			hisilicon,pctrl-delay-offset = <0x0c>;
+			hisilicon,sctrl-reset-bit = <0x10000000>;
+			/*
+			 * 真实输入时钟来自 cfgaxi（PLL2/30 = 48 MHz），
+			 * 而不是 3.18 时钟模型里的 pclk 26 MHz。
+			 */
+			hisilicon,i2c-clk-hz = <48000000>;
+			/* 上电 bring-up 先用标准模式 100 kHz：
+			 * cfgaxi 实际频率还没实测，100 kHz 的时序余量能容忍 2 倍误差。 */
+			clock-frequency = <100000>;
+
+			touchscreen@70 {
+				compatible = "synaptics,rmi4-i2c";
+				reg = <0x70>;
+				/*
+				 * 供电脚必须显式切到 GPIO 功能，否则 PL061 的写操作
+				 * 到不了 pad。厂商 block_ts 里 g19/iomg24 = FUNC1。
+				 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&ts_gpio_default &ts_cfg_default>;
+				interrupt-parent = <&gpio19>;
+				/*
+				 * 必须用下降沿而不是电平低。
+				 * RMI4 的 ATTN 是"有数据拉低、读完释放"，一旦某次读完
+				 * 没有释放（或者我们的线程判出未断言而跳过处理），电平
+				 * 触发会立刻重入，几万次中断砸在 CPU0 上，内核最后打印
+				 * "irq 317: nobody cared" 并 Disabling IRQ #317，整机卡死。
+				 * 厂商通用 rmi_i2c 驱动的默认触发类型也是 IRQF_TRIGGER_FALLING。
+				 */
+				interrupts = <5 IRQ_TYPE_EDGE_FALLING>;
+				/*
+				 * 复位按物理电平控制：低 = 复位，高 = 释放。
+				 * 声明 ACTIVE_HIGH，驱动里 OUT_LOW(5ms) 再拉高，
+				 * 与厂商 tp_gpio_reset 的时序一致。
+				 */
+				reset-gpios = <&gpio19 4 GPIO_ACTIVE_HIGH>;
+				attn-gpios = <&gpio19 5 GPIO_ACTIVE_LOW>;
+				tp-power-gpios = <&gpio7 5 GPIO_ACTIVE_HIGH>;
+				tp-boost-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+			};
+		};
+
+		/*
+		 * I2C3：GPU 供电 DCDC 总线（厂商 REG_BASE_I2C3 = 0xFCB0D000，
+		 * IRQ_I2C3 = GIC SPI 63）。
+		 *
+		 * 原厂 board-k3v2oem1.c:2418 在 PROD_FEATURE_GPU_DCDC_SUPPLY=1
+		 * 时把 hisik3_i2c_gpudcdc_devs 注册到总线 3，里面只有一颗
+		 * TPS62361B @0x60（drivers/power/extral_dynamic_dcdc.c）。
+		 * 引脚：厂商 iomg20/iomg21，NORMAL 模式 FUNC2
+		 * （k3v2_iomux_pins.h:72-73）。
+		 *
+		 * 这条总线只在 GPU 上电时用，频率 100 kHz 足够；补偿参数与
+		 * I2C2 相同（PCTRL SDA 延迟 + SCTRL 控制器复位）。注意 I2C3
+		 * 的时钟门是 EN_REG2 bit29（k3v2_clocks_es.c:504），之前从没
+		 * 开过，所以额外给了 hisilicon,sctrl-clock-bit。
+		 */
+		i2c3: i2c@b0d000 {
+			compatible = "snps,designware-i2c";
+			reg = <0xb0d000 0x1000>;
+			interrupts = <0 63 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c3_pmx_default>;
+			hisilicon,pctrl-sda-delay = <0x00100010>;
+			hisilicon,pctrl-delay-offset = <0x0c>;
+			hisilicon,sctrl-clock-bit = <0x20000000>;
+			hisilicon,sctrl-reset-bit = <0x20000000>;
+			hisilicon,i2c-clk-hz = <48000000>;
+			clock-frequency = <100000>;
+
+			/*
+			 * GPU 核心供电：TPS62361B。
+			 * 原厂 tps6236x_probe 先读 ID（reg0x08），再写
+			 * RAMPCTRL(0x06)=0x62；S10 的 VSEL0/VSEL1 都拉高，
+			 * 所以电压寄存器是 SET3(0x03)。1330 mV =
+			 * 500 mV + 83*10 mV，写 0x80|83（bit7 是模式位，
+			 * 原厂是读回后 &=0x80 再填 step）。
+			 * 使能脚 GPIO2_3（厂商 gpio.h:46/258）。
+			 */
+			gpu_dcdc: dcdc@60 {
+				compatible = "ti,tps62361b";
+				reg = <0x60>;
+				enable-gpios = <&gpio2 3 GPIO_ACTIVE_HIGH>;
+			};
+		};
+
+		/* MMC1 is the vendor board's eMMC controller at 0xFCD04000. */
+		emmc: mmc@d04000 {
+			compatible = "hisilicon,hi4511-dw-mshc";
+			reg = <0xd04000 0x1000>;
+			interrupts = <0 17 4>;
+			clocks = <&clock HI3620_MMC_CLK1>,
+				  <&mmc_clock HI3620_MMC_CIUCLK1>;
+			clock-names = "biu", "ciu";
+			num-slots = <1>;
+			bus-width = <8>;
+			/*
+			 * hws10101u: without cap-mmc-highspeed the core never
+			 * tries HS and the card sits in legacy 25 MHz timing
+			 * (measured 19 MB/s instead of ~35 MB/s). The clock
+			 * driver programs DRV/SAM per rate, so 50 MHz is safe
+			 * to advertise; max-frequency pins the host ceiling.
+			 */
+			cap-mmc-highspeed;
+			max-frequency = <50000000>;
+			non-removable;
+			status = "ok";
+		};
+
+		/*
+		 * Hi6421 PMIC / regulator。
+		 *
+		 * 地址：厂商 REG_BASE_PMUSPI = 0xFCC00000
+		 *   s10fhd/arch/arm/mach-k3v2/include/mach/platform.h:184-186
+		 * amba ranges 基址 0xFC000000（hi3620.dtsi:73）-> 0xc00000，
+		 * 大小 REG_PMUSPI_IOSIZE = PAGE_ALIGN(SZ_1M)。
+		 *
+		 * 3.18 的 hi6421-pmic 是 MMIO regmap（reg_stride = 4,
+		 * val_bits = 8, drivers/mfd/hi6421-pmic-core.c:38-43），
+		 * 与厂商 3.0.8 的 readl(base + reg) 访问方式一致：LDO16 的
+		 * 控制/电压寄存器 = 0x30 << 2 = 0xC0
+		 *   s10fhd/include/linux/mfd/hi6421/hi6421-regulator.h:61,90
+		 *   drivers/regulator/hi6421-regulator.c:366
+		 */
+		/* GPIO17 bits 1/2 are vendor GPIO137/138, PL061 @ 0xFC817000. */
+		volume_keys: k3v2-volume-keys {
+			compatible = "hisilicon,k3v2-gpio-volume-keys";
+			/* 硬件是按下拉低，必须声明 ACTIVE_LOW，否则上报的按下/释放会反过来。 */
+			volume-gpios = <&gpio17 1 GPIO_ACTIVE_LOW>,
+				       <&gpio17 2 GPIO_ACTIVE_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&volume_keys_pmx &volume_keys_cfg>;
+		};
+
+		pmic: pmic@c00000 {
+			compatible = "hisilicon,hi6421-pmic";
+			reg = <0xc00000 0x100000>;
+			interrupt-parent = <&gpio19>;
+			interrupts = <7 8>; 
+
+			regulators {
+				/*
+				 * LCDIO 是 hi6421 LDO16：
+				 *   s10fhd/arch/arm/mach-k3v2/include/mach/
+				 *     board_s10_hi6421_regulator.h:105-107
+				 *       REGULATOR_SUPPLY("lcdio-vcc", "k3_dev_lcd")
+				 * 范围取厂商 LDO16 constraints 1.5V..3.0V
+				 * （同文件 455-470 行）；面板实际设定 1.8V：
+				 *   drivers/video/fbdev/k3/panel/
+				 *     mipi_panasonic_VVX10F002A00.c:510
+				 *
+				 * lcdanalog-vcc 在 S10 上没有使用（厂商 LDO17
+				 * consumer 被 #if 0 掉，同文件 109-115 行），
+				 * 而且本板用的是 Panasonic 面板，
+				 * k3_fb_panel.c:256 的 LCD_VCC_GET 不请求它。
+				 */
+				hi6421_vout4: hi6421_vout4 {
+					regulator-name = "usb20-vcc";
+					regulator-min-microvolt = <1500000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-boot-on;
+				};
+
+				hi6421_vout8: hi6421_vout8 {
+					regulator-name = "usbphy-vcc";
+					regulator-min-microvolt = <1500000>;
+					regulator-max-microvolt = <3300000>;
+					regulator-boot-on;
+				};
+
+				/*
+				 * 触摸供电是 HI6421 LDO6（厂商 ts-vdd，
+				 * board-hi6421-regulator.h:224-239 里 always_on=1）。
+				 * 缺了它触摸没有 1.8V，总线上一个设备都不会应答。
+				 */
+				hi6421_vout6: hi6421_vout6 {
+					regulator-name = "ts-vdd";
+					regulator-min-microvolt = <1500000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-boot-on;
+					regulator-always-on;
+				};
+
+				hi6421_vout16: hi6421_vout16 {
+					regulator-name = "lcdio-vcc";
+					regulator-min-microvolt = <1500000>;
+					regulator-max-microvolt = <3000000>;
+					/*
+					 * 面板供电由 bootloader 打开。内核起来后
+					 * regulator core 会在 late_initcall_sync
+					 * 关掉"没有被任何 consumer 使能"的 regulator，
+					 * 那会把面板电直接断掉，表现为屏幕中途变黑。
+					 * 这里声明成 boot-on + always-on，禁止内核去关它。
+					 */
+					regulator-boot-on;
+					regulator-always-on;
+				};
+			};
+		};
+	};
+
+	usb_dwc2: usb-otg@fd240000 {
+		compatible = "hisilicon,hi3620-dwc2";
+		reg = <0xfd240000 0x40000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 52 4>;
+		clocks = <&clock HI3620_USB2DVC_CLK>;
+		clock-names = "otg";
+		usb20-vcc-supply = <&hi6421_vout4>;
+		usbphy-vcc-supply = <&hi6421_vout8>;
+		dr_mode = "peripheral";
+		status = "okay";
+	};
+
+	/*
+	 * USB2EHCI from the vendor mach-k3v2 platform.h:
+	 * physical base 0xFD201000, IRQ GIC SPI 50.
+	 * These are root platform devices; reg must contain physical addresses.
+	 * The PHY shares SCTRL and the EHCI register bank with other drivers.
+	 */
+	usb_phy: usb-phy@fca09000 {
+		compatible = "hisilicon,hi3620-hsic-phy";
+		reg = <0xfca09000 0x400>;
+		sysctrl = <&sysctrl>;
+		ehci = <&usb_ehci>;
+		clocks = <&clock HI3620_HSIC480_GATE>,
+			  <&clock HI3620_HSIC_GATE>,
+			  <&clock HI3620_USB2HST_CLK>;
+		clock-names = "hsic480", "hsic", "usb2hst";
+		#phy-cells = <0>;
+		status = "ok";
+	};
+
+	usb_ehci: usb@fd201000 {
+		compatible = "generic-ehci";
+		reg = <0xfd201000 0x1000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 50 4>;
+		phys = <&usb_phy>;
+		phy-names = "usb";
+		clocks = <&clock HI3620_USB2HST_CLK>;
+		clock-names = "usb2hst";
+		status = "ok";
+	};
+
+	/*
+	 * TODO(3.18 移植清单，按优先级)：
+	 *  1. 存储：dw_mmc-k3 节点 (MMC0 0xFCD03000 eMMC / MMC1 0xFCD04000 SD)。
+	 *  2. 电源：hi6421-pmic (hisilicon,hi6421-pmic) + hi6421-regulator。
+	 *  3. 显示：drivers/video/k3 的 k3_fb + EDC，需重写为 platform_driver + DT。
+	 *  4. USB：HSIC PHY + generic EHCI 已接入；尚待上板验证枚举。
+	 *  5. GPU：galcore (GC4000) 树外模块。
+	 */
+};
+
+&sysctrl {
+	mmc_clock: mmc-clock {
+		compatible = "hisilicon,hi3620-mmc-clock";
+		#clock-cells = <1>;
+	};
+};
+
+/*
+ * ===================== LCD / PWM 背光 pinmux =====================
+ *
+ * 数据来源全部是厂商 3.0.8 树（只读，未修改）：
+ *
+ *  arch/arm/mach-k3v2/k3v2_iomux_blocks.h
+ *   - lcd_pins[] = { &aj27, &af25, &af26, &k23 }          162-165 行
+ *     （CONFIG_LCD_PANASONIC_VVX10F002A00 分支；S10 的 defconfig
+ *       hisi-s10_A_defconfig:1811 打开了该选项）
+ *   - lcd_func_array1[]   = {FUNC1, FUNC1, FUNC0, FUNC1}  690 行
+ *   - lcd_pullud_array1[] = {NOPULL, NOPULL, NOPULL, NOPULL} 691 行
+ *   - lcd_drv_array1[]    = {RESERVE, RESERVE, RESERVE, RESERVE} 692 行
+ *     （RESERVE == -1：厂商不写驱动能力）
+ *   - lcd_config[] 的 [NORMAL]/[GPIO]/[LOWPOWER] 三项引用同一组数组
+ *     693-697 行 —— 所以本板的 lcd_idle 与 lcd_default 取值完全相同。
+ *
+ *  arch/arm/mach-k3v2/k3v2_iomux_blocks_s10.c
+ *   - pwm_pins_s10[] = { &d28 }   67-75 行：`#if 0` 分支（&b27）被编译掉，
+ *     生效的是只含 d28 的 `#else` 分支。
+ *   - pwm_func_normal_s10[] = {FUNC0}、pwm_pullud_array1_s10[] = {NOPULL}、
+ *     pwm_drv_array1_s10[] = {LEVEL2}        435-439 行（生效分支）
+ *   - pwm_config_s10[]: [NORMAL] = {FUNC0, NOPULL, LEVEL2}
+ *                       [GPIO]/[LOWPOWER] = {FUNC1, PULLDOWN, LEVEL2}
+ *                                          441-445 行
+ *
+ *  arch/arm/mach-k3v2/k3v2_iomux_pins.h（pin -> IOMG/IOCG 寄存器）
+ *   - aj27 "keypad_out6"  iomg71 @0x124  iocg154 @0xA48   541 行
+ *   - af25 "keypad_out7"  iomg72 @0x128  iocg155 @0xA4C   346 行
+ *   - af26 "efuse_csb"    iomg0  @0x000  iocg7   @0x828   452 行
+ *   - k23  "rftcxo_pwr"   iomg90 @0x178  iocg186 @0xAC8   378 行
+ *   - d28  "pwm_out0"     iomg82 @0x154  iocg168 @0xA80   434 行
+ *   所有 IOMG/IOCG 偏移都以 REG_BASE_IOC(0xFC803000) 为基址
+ *   （k3v2_iomux_pins.h:53/154 的 IOMUX_IOMG/IOMUX_IOCG 宏）。
+ *   pmx0 就是 0x803000，所以 IOMG 偏移原样可用；
+ *   pmx1 是 0x803800，而 IOCG 从 +0x800 开始，故 pmx1 内偏移 = iocg - 0x800。
+ *   全部偏移 4 字节对齐，且分别落在 pmx0 的 0x188、pmx1 的 0x2dc 之内。
+ *
+ * 取值换算：
+ *   mux  ：func_arrayN = {0,1,...} 即寄存器值 == FUNC 序号；pmx0 的
+ *          pinctrl-single,function-mask = <7>，写 0/1 与厂商
+ *          __raw_writel(0/1, iomg_reg)（k3v2_iomux.c:53）等价。
+ *   pull ：NOPULL=0 / PULLDOWN=2，对应 iocg_pullupdown_mask 的位 1:0
+ *          （枚举见 s10fhd/include/linux/mux.h:14-18）；用
+ *          bias-pullup/bias-pulldown 的 enable/disable 描述（写法参照
+ *          hi3620-hi4511.dts:319-353 board_np_pins）。
+ *   drive：LEVEL2=3，对应 iocg_drivestrength_mask 的位 7:4 => 3<<4 = 0x30
+ *          （写法参照 hi3620-hi4511.dts:345）。
+ *          iocg7/154/155/186 的 drivestrength_mask 是 0x0000，
+ *          厂商本来就不配置驱动能力，因此这些 pin 不写 drive-strength。
+ */
+
+&pmx0 {
+	/* I2C2：厂商 d20/d22 = IOMG26/27，FUNC0（0x068/0x06c）。 */
+	i2c2_pmx_default: i2c2_pmx_default {
+		pinctrl-single,pins = <
+			0x068 0x0	/* I2C2_SCL */
+			0x06c 0x0	/* I2C2_SDA */
+		>;
+	};
+	/*
+	 * I2C3：厂商 iomg20/21，NORMAL 模式 FUNC2
+	 * （k3v2_iomux_blocks.h:388-394 i2c3_func_array1）。
+	 */
+	i2c3_pmx_default: i2c3_pmx_default {
+		pinctrl-single,pins = <
+			0x050 0x2	/* I2C3_SCL */
+			0x054 0x2	/* I2C3_SDA */
+		>;
+	};
+	/*
+	 * 触摸供电使能 / 5V boost：厂商 block_ts 里 g19 在 NORMAL/GPIO 两种
+	 * 模式都是 FUNC1，即这块 CS 芯片上 iomg24 的 FUNC1 才是 GPIO。
+	 * pmx0 的 gpio-range 也证实 pins 13..41 的 GPIO 功能是 1。
+	 * 不显式切这一脚，GPIO_7_5(61) 的拉高写不进 pad，触摸永远不上电。
+	 */
+	ts_gpio_default: ts_gpio_default {
+		pinctrl-single,pins = <
+			0x060 0x1	/* g19  iomg24 -> GPIO7_5  tp 1v8/3v3 en */
+			0x004 0x0	/* ad26 iomg1  -> GPIO0_6  5V boost（pins 0..2 = FUNC0） */
+		>;
+	};
+	/* keypad_in0/1: vendor IOMG73/74, FUNC1 (0x12c/0x130). */
+	volume_keys_pmx: volume_keys_pmx {
+		pinctrl-single,pins = <
+			0x12c 0x1	/* keypad_in0 / GPIO17_1 */
+			0x130 0x1	/* keypad_in1 / GPIO17_2 */
+		>;
+	};
+	/* 厂商 lcd_config[NORMAL].func_value = {FUNC1, FUNC1, FUNC0, FUNC1} */
+	lcd_pmx_default: lcd_pmx_default {
+		pinctrl-single,pins = <
+			0x124 0x1	/* aj27 keypad_out6  (iomg71) FUNC1 */
+			0x128 0x1	/* af25 keypad_out7  (iomg72) FUNC1 */
+			0x000 0x0	/* af26 efuse_csb    (iomg0)  FUNC0 */
+			0x178 0x1	/* k23  rftcxo_pwr   (iomg90) FUNC1 */
+		>;
+	};
+
+	/* 厂商 lcd_config[LOWPOWER] 与 NORMAL 完全相同 */
+	lcd_pmx_idle: lcd_pmx_idle {
+		pinctrl-single,pins = <
+			0x124 0x1	/* aj27 keypad_out6  (iomg71) FUNC1 */
+			0x128 0x1	/* af25 keypad_out7  (iomg72) FUNC1 */
+			0x000 0x0	/* af26 efuse_csb    (iomg0)  FUNC0 */
+			0x178 0x1	/* k23  rftcxo_pwr   (iomg90) FUNC1 */
+		>;
+	};
+
+	/* 厂商 pwm_config_s10[NORMAL].func_value = {FUNC0} */
+	pwm_pmx_default: pwm_pmx_default {
+		pinctrl-single,pins = <
+			0x154 0x0	/* d28 pwm_out0 (iomg82) FUNC0 */
+		>;
+	};
+
+	/* 厂商 pwm_config_s10[LOWPOWER].func_value = {FUNC1} */
+	pwm_pmx_idle: pwm_pmx_idle {
+		pinctrl-single,pins = <
+			0x154 0x1	/* d28 pwm_out0 (iomg82) FUNC1 */
+		>;
+	};
+};
+
+&pmx1 {
+	/* I2C2 引脚配置：厂商 IOCG79/80，NOPULL + LEVEL2(6mA) 驱动。 */
+	i2c2_cfg_default: i2c2_cfg_default {
+		pinctrl-single,pins = <
+			0x118 0x0	/* I2C2_SCL (iocg79) */
+			0x11c 0x0	/* I2C2_SDA (iocg80) */
+		>;
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+		/* 厂商 i2c2_drv_array1 = LEVEL2(3)，字段在 bit7:4。写 0 会
+		 * 让 pad 失去驱动能力，控制器发 1 读回 0，报 lost arbitration。 */
+		pinctrl-single,drive-strength = <0x30 0xf0>;
+	};
+	/* 触摸供电脚：厂商 IOCG77 = NOPULL + LEVEL2。 */
+	ts_cfg_default: ts_cfg_default {
+		pinctrl-single,pins = <
+			0x110 0x0	/* g19 / iocg77 */
+		>;
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+		pinctrl-single,drive-strength = <0x30 0xf0>;
+	};
+	/* vendor IOCG156/157: pmx1-relative 0x250/0x25c, PULLUP. */
+	volume_keys_cfg: volume_keys_cfg {
+		pinctrl-single,pins = <
+			0x250 0x0	/* keypad_in0 / IOCG156 */
+			0x25c 0x0	/* keypad_in1 / IOCG157 */
+		>;
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <1 1 1 1>;
+	};
+	/*
+	 * 厂商 lcd_config[NORMAL]：pull = NOPULL，drive = RESERVE（不配置）。
+	 * IOCG 偏移：iocg154/155/7/186 -> 0x248/0x24c/0x028/0x2c8。
+	 */
+	lcd_cfg_default: lcd_cfg_default {
+		pinctrl-single,pins = <
+			0x248 0x0	/* aj27 keypad_out6  (iocg154) */
+			0x24c 0x0	/* af25 keypad_out7  (iocg155) */
+			0x028 0x0	/* af26 efuse_csb    (iocg7)   */
+			0x2c8 0x0	/* k23  rftcxo_pwr   (iocg186) */
+		>;
+		/* NOPULL = 位1:0 全 0 */
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+	};
+
+	/* 厂商 lcd_config[LOWPOWER]：与 NORMAL 相同 */
+	lcd_cfg_idle: lcd_cfg_idle {
+		pinctrl-single,pins = <
+			0x248 0x0	/* aj27 keypad_out6  (iocg154) */
+			0x24c 0x0	/* af25 keypad_out7  (iocg155) */
+			0x028 0x0	/* af26 efuse_csb    (iocg7)   */
+			0x2c8 0x0	/* k23  rftcxo_pwr   (iocg186) */
+		>;
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+	};
+
+	/*
+	 * 厂商 pwm_config_s10[NORMAL]：pull = NOPULL，drive = LEVEL2。
+	 * IOCG 偏移：iocg168 -> 0x280（drivestrength_mask = 0x00f0）。
+	 */
+	pwm_cfg_default: pwm_cfg_default {
+		pinctrl-single,pins = <
+			0x280 0x0	/* d28 pwm_out0 (iocg168) */
+		>;
+		pinctrl-single,bias-pulldown = <0 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+		pinctrl-single,drive-strength = <0x30 0xf0>;	/* LEVEL2 */
+	};
+
+	/*
+	 * 厂商 pwm_config_s10[LOWPOWER]：pull = PULLDOWN，drive = LEVEL2。
+	 */
+	pwm_cfg_idle: pwm_cfg_idle {
+		pinctrl-single,pins = <
+			0x280 0x0	/* d28 pwm_out0 (iocg168) */
+		>;
+		pinctrl-single,bias-pulldown = <2 2 0 2>;
+		pinctrl-single,bias-pullup = <0 1 0 1>;
+		pinctrl-single,drive-strength = <0x30 0xf0>;	/* LEVEL2 */
+	};
+};
+
+/*
+ * DT fstab for the Android 11 second stage.
+ *
+ * The diagnostic first stage mounts p16 by hand and SwitchRoot()s to it, so
+ * the ramdisk that normally carries /fstab.<hardware> is gone by the time
+ * init re-reads the default fstab: ReadDefaultFstab() then finds nothing and
+ * /data is never mounted (post-fs-data dies with EROFS on /data/apex).
+ *
+ * fs_mgr's ReadFstabFromDt() looks at <android_dt_dir>/fstab, one child node
+ * per mount point, each with dev/type/mnt_flags/fsmgr_flags string
+ * properties. For bring-up these point at tmpfs so the real /data (p22) is
+ * not touched; swap dev/type/fsmgr_flags later to use mmcblk0p22.
+ */
+/ {
+	firmware {
+		android {
+			compatible = "android,firmware";
+			fstab {
+				compatible = "android,fstab";
+				data {
+					dev = "tmpfs";
+					type = "tmpfs";
+					mnt_flags = "nosuid,nodev,noatime,mode=0751";
+					fsmgr_flags = "wait";
+				};
+				cache {
+					dev = "tmpfs";
+					type = "tmpfs";
+					mnt_flags = "nosuid,nodev,noatime,mode=0771";
+					fsmgr_flags = "wait";
+				};
+				metadata {
+					dev = "tmpfs";
+					type = "tmpfs";
+					mnt_flags = "nosuid,nodev,noatime,mode=0700";
+					fsmgr_flags = "wait";
+				};
+			};
+		};
+	};
+};
+
+/* hws10101u: IPPS power-management MCU. The vendor kernel uploads a 32 KiB
+ * firmware image here and lets the MCU own CPU/GPU/DDR DVFS; without that the
+ * A9s never leave the bootloader's 400 MHz safe clock.
+ */
+/ {
+	mcu: mcu@fd000000 {
+		compatible = "hisilicon,hi3620-mcu";
+		reg = <0xfd000000 0x10000>;
+		clocks = <&clock HI3620_MCU_CLK>;
+	};
+};

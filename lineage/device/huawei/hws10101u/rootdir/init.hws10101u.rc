@@ -1,0 +1,23 @@
+# hws10101u / K3V2 设备初始化
+# 通用逻辑由 system/core/rootdir/init.rc 处理，这里只补板级差异。
+
+on early-init
+    mkdir /data 0771 system system
+    exec - root root -- /system/bin/sh -c 'echo "hws10101u-rc v17" > /dev/kmsg'
+
+on init
+    # 显示/输入设备节点权限在 ueventd 里处理
+    setprop ro.hardware hws10101u
+    # 3.18 binder 只有单个 misc 设备（没有 binderfs、没有多 context），
+    # 这里把 Treble 的三个设备路径都指向它，否则 hwservicemanager 打不开
+    # /dev/hwbinder 会直接 abort。
+    symlink /dev/binder /dev/hwbinder
+    symlink /dev/binder /dev/vndbinder
+
+on late-init
+    # 3.18 binder 只有一个 misc 设备：确保三个路径都可用、权限放开，
+    # 并把实际节点状态打到 kmsg（串口可见），用于确认失败原因。
+    exec - root root -- /system/bin/sh -c 'chmod 666 /dev/binder 2>/dev/null; ln -sf /dev/binder /dev/hwbinder; ln -sf /dev/binder /dev/vndbinder; ls -l /dev/binder /dev/hwbinder /dev/vndbinder > /dev/kmsg 2>&1'
+
+on boot
+    setprop persist.sys.usb.config adb

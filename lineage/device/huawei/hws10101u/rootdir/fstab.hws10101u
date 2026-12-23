@@ -1,0 +1,8 @@
+# Android 11 fstab (first stage)
+# <src> <mnt_point> <type> <mnt_flags> <fs_mgr_flags>
+#
+# 18.1 的 first_stage_mount 约定：system 分区挂到 /system。
+# 实机分区见 BoardConfig.mk。
+/dev/block/mmcblk0p16   /system    ext4   ro,barrier=1          wait,first_stage_mount
+/dev/block/mmcblk0p15   /cache     ext4   nosuid,nodev          wait
+/dev/block/mmcblk0p99   /data      ext4   nosuid,nodev,noatime  wait

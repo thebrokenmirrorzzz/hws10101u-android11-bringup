@@ -1,0 +1,67 @@
+diff --git a/src/Main/FrameBuffer.cpp b/src/Main/FrameBuffer.cpp
+index 2dc5cd66..9382ed04 100644
+--- a/src/Main/FrameBuffer.cpp
++++ b/src/Main/FrameBuffer.cpp
+@@ -37,6 +37,8 @@ namespace sw
+ 		this->topLeftOrigin = topLeftOrigin;
+ 
+ 		framebuffer = nullptr;
++		renderbuffer = nullptr;
++		blitFunction = nullptr;
+ 
+ 		this->width = width;
+ 		this->height = height;
+@@ -104,6 +106,14 @@ namespace sw
+ 			return;
+ 		}
+ 
++		// hws10101u: a zero-sized window makes copyRoutine() emit an empty
++		// routine, whose entry point is null; calling it used to jump to 0
++		// and kill the app's RenderThread.
++		if(width <= 0 || height <= 0)
++		{
++			return;
++		}
++
+ 		if(!lock())
+ 		{
+ 			return;
+@@ -153,7 +163,13 @@ namespace sw
+ 		{
+ 			blitState = updateState;
+ 			blitRoutine = copyRoutine(blitState);
+-			blitFunction = (void(*)(void*, void*, Cursor*))blitRoutine->getEntry();
++			blitFunction = blitRoutine ? (void(*)(void*, void*, Cursor*))blitRoutine->getEntry() : nullptr;
++		}
++
++		// hws10101u: never call a blit routine that failed to materialise.
++		if(!blitFunction)
++		{
++			return;
+ 		}
+ 
+ 		blitFunction(framebuffer, renderbuffer, &cursor);
+diff --git a/src/OpenGL/libEGL/Config.cpp b/src/OpenGL/libEGL/Config.cpp
+index 62dc92fa..bafb555b 100644
+--- a/src/OpenGL/libEGL/Config.cpp
++++ b/src/OpenGL/libEGL/Config.cpp
+@@ -227,6 +227,19 @@ bool CompareConfig::operator()(const Config &x, const Config &y) const
+ 	SORT_SMALLER(mDepthSize);
+ 	SORT_SMALLER(mStencilSize);
+ 	SORT_SMALLER(mAlphaMaskSize);
++	/*
++	 * hws10101u: prefer the config whose render target format equals the
++	 * display format (EGL_FRAMEBUFFER_TARGET_ANDROID). FrameBuffer::copy()
++	 * converts source -> destination on every swap, so a mismatch costs a
++	 * full-screen per-pixel R/B swap on the CPU; matching them turns the
++	 * swap into a straight copy. The default order sorts by native visual
++	 * ID, where RGBA_8888 (1) beats BGRA_8888 (5) even when the display is
++	 * BGRA, which is exactly the mismatch this port cannot afford.
++	 */
++	if(x.mFramebufferTargetAndroid != y.mFramebufferTargetAndroid)
++	{
++		return x.mFramebufferTargetAndroid > y.mFramebufferTargetAndroid;
++	}
+ 	SORT_SMALLER(mNativeVisualType);
+ 	SORT_SMALLER(mNativeVisualID);
+ 

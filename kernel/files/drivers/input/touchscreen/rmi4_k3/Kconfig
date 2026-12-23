@@ -1,0 +1,33 @@
+#
+# Synaptics RMI4 touch controller, ported from the 3.18 tree which was itself
+# ported from the K3V2 3.0.8 BSP. Kept as a private stack because it carries the
+# board power/reset/ATTN handling (tp-power, tp-boost, reset, attn) that the
+# mainline rmi4 stack does not have.
+#
+config TOUCHSCREEN_RMI4
+	tristate "Synaptics RMI4 touchscreen (K3V2 port)"
+	depends on I2C
+	help
+	  Synaptics RMI4 over I2C, used by the Huawei MediaPad 10 FHD
+	  (TM2263-002 on I2C2 address 0x70).
+
+if TOUCHSCREEN_RMI4
+
+config RMI4K3_BUS
+	bool "RMI4 bus support"
+	default y
+
+config RMI4K3_I2C
+	bool "RMI4 I2C transport"
+	depends on I2C
+	default y
+
+config RMI4K3_GENERIC
+	bool "RMI4 generic driver and F01"
+	default y
+
+config RMI4K3_F11
+	bool "RMI4 F11 2D touch"
+	default y
+
+endif

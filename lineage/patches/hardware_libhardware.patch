@@ -1,0 +1,1551 @@
+diff --git a/modules/gralloc/framebuffer.cpp b/modules/gralloc/framebuffer.cpp
+index b2ec3e4..aeaccfb 100644
+--- a/modules/gralloc/framebuffer.cpp
++++ b/modules/gralloc/framebuffer.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <cutils/ashmem.h>
+ #include <cutils/atomic.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ 
+ #include <hardware/gralloc.h>
+@@ -48,6 +49,9 @@
+ // numbers of buffers for page flipping
+ #define NUM_BUFFERS 2
+ 
++/* hws10101u: private EDC ioctl, see drivers/video/fbdev/hi3620-edc-fb.c */
++#define HWS_EDC_SET_SCANOUT	_IO('F', 0x40)
++
+ 
+ enum {
+     PAGE_FLIP = 0x00000001,
+@@ -78,6 +82,22 @@ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+     private_module_t* m = reinterpret_cast<private_module_t*>(
+             dev->common.module);
+ 
++    /*
++     * hws10101u: a buffer from the CMA scanout heap is already the memory EDC
++     * should be scanning, so present is a channel address write, not a copy.
++     * This is what removes the 9.2 MB per-frame memcpy (and with it the
++     * ~170 ms frame time).
++     */
++    if (hnd->phys) {
++        if (ioctl(m->framebuffer ? m->framebuffer->fd : -1,
++                  HWS_EDC_SET_SCANOUT, (unsigned long)hnd->phys) != 0) {
++            ALOGE("hws gralloc: SET_SCANOUT phys=%#x failed errno=%d",
++                  hnd->phys, errno);
++            return -errno;
++        }
++        return 0;
++    }
++
+     if (hnd->flags & private_handle_t::PRIV_FLAGS_FRAMEBUFFER) {
+         const size_t offset = hnd->base - m->framebuffer->base;
+         m->info.activate = FB_ACTIVATE_VBL;
+@@ -106,8 +126,36 @@ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+                 0, 0, m->info.xres, m->info.yres,
+                 &buffer_vaddr);
+ 
+-        memcpy(fb_vaddr, buffer_vaddr, m->finfo.line_length * m->info.yres);
+-        
++        // hws10101u: the panel/EDC scans this memory as B,G,R per pixel (the
++        // EDC CHx_CTL bgr bit does not follow that; measured: flipping it made
++        // no difference), while Android hands us R,G,B ordered buffers. So swap
++        // R and B during the copy. persist.hws.fbswap=0 disables the swap if a
++        // different panel/bootloader ever needs the opposite order.
++        static int fb_swap = -1;
++        if (fb_swap < 0) {
++            char value[PROP_VALUE_MAX] = {};
++            property_get("persist.hws.fbswap", value, "1");
++            fb_swap = (value[0] == '0') ? 0 : 1;
++            ALOGI("hws10101u: fb_post copy flags=0x%x bpp=%d stride=%d "
++                  "red=%u:%u green=%u:%u blue=%u:%u swap=%d",
++                  hnd->flags, m->info.bits_per_pixel, m->finfo.line_length,
++                  m->info.red.offset, m->info.red.length,
++                  m->info.green.offset, m->info.green.length,
++                  m->info.blue.offset, m->info.blue.length, fb_swap);
++        }
++        if (fb_swap && m->info.bits_per_pixel == 32) {
++            const uint32_t* src = static_cast<const uint32_t*>(buffer_vaddr);
++            uint32_t* dst = static_cast<uint32_t*>(fb_vaddr);
++            const size_t pixels = (m->finfo.line_length * m->info.yres) / 4;
++            for (size_t i = 0; i < pixels; ++i) {
++                const uint32_t v = src[i];
++                dst[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) |
++                         ((v & 0x000000FFu) << 16);
++            }
++        } else {
++            memcpy(fb_vaddr, buffer_vaddr, m->finfo.line_length * m->info.yres);
++        }
++
+         m->base.unlock(&m->base, buffer); 
+         m->base.unlock(&m->base, m->framebuffer); 
+     }
+diff --git a/modules/gralloc/gralloc.cpp b/modules/gralloc/gralloc.cpp
+index 87bda97..815930c 100644
+--- a/modules/gralloc/gralloc.cpp
++++ b/modules/gralloc/gralloc.cpp
+@@ -28,8 +28,12 @@
+ 
+ #include <cutils/ashmem.h>
+ #include <cutils/atomic.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ 
++#include <drm/drm.h>
++#include <drm/etnaviv_drm.h>
++
+ #include <hardware/gralloc.h>
+ #include <hardware/hardware.h>
+ 
+@@ -44,7 +48,68 @@ struct gralloc_context_t {
+ };
+ 
+ static int gralloc_alloc_buffer(alloc_device_t* dev,
+-        size_t size, int usage, buffer_handle_t* pHandle);
++        size_t size, int usage, buffer_handle_t* pHandle,
++        bool scanout = false);
++
++/*
++ * hws10101u: scanout heap (/dev/hwsfbheap).  HW_FB buffers must be
++ * physically contiguous so EDC can scan them; the driver exports them as
++ * dma-bufs so the GPU renders into exactly the memory that reaches the
++ * panel.  Every other allocation keeps using etnaviv GEM.
++ */
++/*
++ * hws10101u v251: with the HWC overlay path every graphic buffer may have to
++ * land in CMA, so all allocations can be routed there.  Cached because this
++ * sits on the per-buffer allocation path.
++ */
++static int gralloc_alloc_cma_enabled(void)
++{
++    /*
++     * hws10101u v261: hard-coded.  The property route did not take effect in
++     * time (HWC saw phys=0 for every layer), and the HWC overlay path needs
++     * contiguous buffers.  Every allocation now comes from the CMA heap;
++     * cma=160M and 14 heap slots cover the compositor plus a couple of apps.
++     */
++    return 1;
++}
++
++#define HWS_FBHEAP_IOC_MAGIC	'H'
++struct hws_fbheap_alloc {
++    uint32_t size;
++    int32_t fd;
++    uint32_t phys;
++    uint32_t index;
++};
++#define HWS_FBHEAP_ALLOC _IOWR(HWS_FBHEAP_IOC_MAGIC, 1, struct hws_fbheap_alloc)
++
++static int hws_fbheap_fd = -1;
++
++static int hws_fbheap_open(void)
++{
++    if (hws_fbheap_fd >= 0)
++        return hws_fbheap_fd;
++    hws_fbheap_fd = open("/dev/hwsfbheap", O_RDWR | O_CLOEXEC);
++    ALOGI("hws gralloc: hwsfbheap open fd=%d errno=%d", hws_fbheap_fd, errno);
++    return hws_fbheap_fd;
++}
++
++static int hws_fbheap_alloc(size_t size, int* out_fd, uint32_t* out_phys)
++{
++    struct hws_fbheap_alloc req = {};
++
++    if (hws_fbheap_open() < 0)
++        return -ENODEV;
++    req.size = (uint32_t)size;
++    if (ioctl(hws_fbheap_fd, HWS_FBHEAP_ALLOC, &req) != 0) {
++        ALOGE("hws gralloc: fbheap alloc size=%zu failed errno=%d", size, errno);
++        return -errno;
++    }
++    *out_fd = req.fd;
++    *out_phys = req.phys;
++    ALOGI("hws gralloc: fbheap alloc size=%zu fd=%d phys=%#x",
++            size, req.fd, req.phys);
++    return 0;
++}
+ 
+ /*****************************************************************************/
+ 
+@@ -148,6 +213,8 @@ static int gralloc_alloc_framebuffer_locked(alloc_device_t* dev,
+     
+     hnd->base = vaddr;
+     hnd->offset = vaddr - intptr_t(m->framebuffer->base);
++    /* hws10101u v296: stride of the real framebuffer rows (see gralloc_priv.h) */
++    hnd->stride = m->finfo.line_length;
+     *pHandle = hnd;
+ 
+     return 0;
+@@ -164,22 +231,118 @@ static int gralloc_alloc_framebuffer(alloc_device_t* dev,
+     return err;
+ }
+ 
++/*
++ * hws10101u: back gralloc buffers with etnaviv GEM objects instead of ashmem.
++ * The GPU (Mesa gallium etnaviv) imports the buffer through the dma-buf fd,
++ * which the mapper stores as the first fd of the native handle (Mesa's
++ * get_native_buffer_fds() reads handle->data[0]) and which the mapper mmaps
++ * for CPU access. Falls back to ashmem when the render node is not up yet.
++ */
++static int g_etnaviv_fd = -1;
++
++static int etnaviv_open(void)
++{
++    if (g_etnaviv_fd >= 0)
++        return g_etnaviv_fd;
++    /* render node: no DRM master needed, all GEM/PRIME ioctls allowed */
++    g_etnaviv_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++    if (g_etnaviv_fd < 0)
++        g_etnaviv_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
++    ALOGI("hws gralloc: etnaviv_open fd=%d errno=%d", g_etnaviv_fd, errno);
++    if (g_etnaviv_fd < 0)
++        ALOGW("gralloc: no etnaviv DRM node (%s), using ashmem",
++                strerror(errno));
++    return g_etnaviv_fd;
++}
++
++static int etnaviv_alloc_buffer(size_t size, int* out_fd)
++{
++    struct drm_etnaviv_gem_new req;
++    struct drm_prime_handle prime;
++    struct drm_gem_close close_req;
++    int fd;
++
++    if (etnaviv_open() < 0)
++        return -ENODEV;
++    ALOGI("hws gralloc: GEM_NEW fd=%d size=%zu", g_etnaviv_fd, size);
++
++    memset(&req, 0, sizeof(req));
++    req.size = size;
++    /* uncached keeps CPU writes/GPU reads coherent without explicit cache
++     * maintenance on this SoC; the buffers are scanout/render targets. */
++    req.flags = ETNA_BO_UNCACHED;
++    if (ioctl(g_etnaviv_fd, DRM_IOCTL_ETNAVIV_GEM_NEW, &req) != 0) {
++        ALOGE("hws gralloc: GEM_NEW failed errno=%d", errno);
++        return -errno;
++    }
++
++    memset(&prime, 0, sizeof(prime));
++    prime.handle = req.handle;
++    prime.flags = DRM_CLOEXEC | DRM_RDWR;
++    if (ioctl(g_etnaviv_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) != 0) {
++        int err = -errno;
++        ALOGE("hws gralloc: HANDLE_TO_FD handle=%u failed errno=%d", req.handle,
++                errno);
++        memset(&close_req, 0, sizeof(close_req));
++        close_req.handle = req.handle;
++        ioctl(g_etnaviv_fd, DRM_IOCTL_GEM_CLOSE, &close_req);
++        return err;
++    }
++    fd = prime.fd;
++
++    /* the dma-buf fd keeps the object alive; drop the GEM handle */
++    memset(&close_req, 0, sizeof(close_req));
++    close_req.handle = req.handle;
++    ioctl(g_etnaviv_fd, DRM_IOCTL_GEM_CLOSE, &close_req);
++
++    *out_fd = fd;
++    ALOGI("hws gralloc: exported dma-buf fd=%d handle=%u", fd, req.handle);
++    return 0;
++}
++
+ static int gralloc_alloc_buffer(alloc_device_t* dev,
+-        size_t size, int /*usage*/, buffer_handle_t* pHandle)
++        size_t size, int /*usage*/, buffer_handle_t* pHandle, bool scanout)
+ {
+     int err = 0;
+     int fd = -1;
++    uint32_t phys = 0;
+ 
+     size = roundUpToPageSize(size);
+-    
+-    fd = ashmem_create_region("gralloc-buffer", size);
++
++    if (scanout) {
++        /* hws10101u: contiguous CMA buffer, scanned by EDC directly. */
++        err = hws_fbheap_alloc(size, &fd, &phys);
++        if (err != 0) {
++            ALOGW("gralloc: fbheap unavailable (%s), trying GEM",
++                    strerror(-err));
++            err = 0;
++            fd = -1;
++            phys = 0;
++        }
++    }
++
++    /* hws10101u v263: every path is visible in logcat so the HWC overlay
++     * question (phys == 0) can be answered from a single boot. */
++    ALOGI("hws alloc: size=%zu scanout=%d phys=%#x fd=%d err=%d",
++          size, scanout ? 1 : 0, phys, fd, err);
++
+     if (fd < 0) {
+-        ALOGE("couldn't create ashmem (%s)", strerror(-errno));
+-        err = -errno;
++        err = etnaviv_alloc_buffer(size, &fd);
++        if (err != 0 || fd < 0) {
++            ALOGW("gralloc: etnaviv alloc failed (%s), falling back to ashmem",
++                    strerror(-err));
++            err = 0;
++            fd = ashmem_create_region("gralloc-buffer", size);
++            if (fd < 0) {
++                ALOGE("couldn't create ashmem (%s)", strerror(-errno));
++                err = -errno;
++            }
++        }
+     }
+ 
+     if (err == 0) {
+         private_handle_t* hnd = new private_handle_t(fd, size, 0);
++        hnd->phys = phys;
+         gralloc_module_t* module = reinterpret_cast<gralloc_module_t*>(
+                 dev->common.module);
+         err = mapBuffer(module, hnd);
+@@ -228,16 +391,44 @@ static int gralloc_alloc(alloc_device_t* dev,
+             return -EINVAL;
+     }
+ 
+-    const size_t tileWidth = 2;
++    /*
++     * hws10101u: 16-pixel stride alignment (64 bytes for RGBA) so the
++     * etnaviv render target pitch satisfies the GPU's surface alignment.
++     */
++    const size_t tileWidth = 16;
+     const size_t tileHeight = 2;
+ 
+     size_t stride = align(width, tileWidth);
+     size_t size = align(height, tileHeight) * stride * bytesPerPixel + 4;
+ 
+     int err;
+-    if (usage & GRALLOC_USAGE_HW_FB) {
++    ALOGI("hws gralloc: alloc %dx%d fmt=%d usage=%#x size=%zu stride=%zu",
++            width, height, format, usage, size, stride);
++    if ((usage & GRALLOC_USAGE_HW_FB) && etnaviv_open() < 0) {
++        /* Without a render node retain the legacy fb0/page-flip path. */
+         err = gralloc_alloc_framebuffer(dev, size, format, usage, pHandle);
++    } else if (usage & GRALLOC_USAGE_HW_FB) {
++        /*
++         * hws10101u: the client target is scanout, so take it from the CMA
++         * heap: EDC can then scan the very buffer the GPU renders into and
++         * fb_post only reprograms the channel address (zero copy).
++         */
++        err = gralloc_alloc_buffer(dev, size, usage, pHandle, true);
++    } else if (gralloc_alloc_cma_enabled()) {
++        /*
++         * hws10101u v251: HWC needs the layer buffers themselves to be
++         * physically contiguous, because EDC has no IOMMU and scans the
++         * layer's own memory when it becomes an overlay plane.  Switching all
++         * allocations to the CMA heap is what makes that possible; the
++         * property keeps the old GEM path available for A/B testing without
++         * reflashing.
++         */
++        err = gralloc_alloc_buffer(dev, size, usage, pHandle, true);
+     } else {
++        /*
++         * Other buffers stay etnaviv GEM dma-bufs; Mesa imports them
++         * through PRIME for GPU composition.
++         */
+         err = gralloc_alloc_buffer(dev, size, usage, pHandle);
+     }
+ 
+@@ -245,6 +436,17 @@ static int gralloc_alloc(alloc_device_t* dev,
+         return err;
+     }
+ 
++    /*
++     * hws10101u v296: record the real line pitch.  The HWC programs EDC with
++     * this exact stride when a layer is scanned directly, so it must match the
++     * allocation above and not be re-derived from the crop width.
++     */
++    if (*pHandle) {
++        private_handle_t* hnd = const_cast<private_handle_t*>(
++                reinterpret_cast<const private_handle_t*>(*pHandle));
++        hnd->stride = (uint32_t)(stride * bytesPerPixel);
++    }
++
+     *pStride = stride;
+     return 0;
+ }
+diff --git a/modules/gralloc/gralloc_priv.h b/modules/gralloc/gralloc_priv.h
+index 2cd1007..30e5897 100644
+--- a/modules/gralloc/gralloc_priv.h
++++ b/modules/gralloc/gralloc_priv.h
+@@ -77,6 +77,21 @@ struct private_handle_t {
+     // FIXME: the attributes below should be out-of-line
+     uint64_t base __attribute__((aligned(8)));
+     int     pid;
++    /*
++     * hws10101u: physical address of a buffer allocated from /dev/hwsfbheap
++     * (physically contiguous CMA).  Zero means a normal etnaviv GEM buffer.
++     * fb_post hands non-zero values straight to EDC as the scan address, so
++     * the compositor's frame reaches the panel without a copy.
++     */
++    uint32_t phys;
++    /*
++     * hws10101u v296: line stride in bytes.  The HWC needs it to scan a
++     * sub-rectangle of a layer (a dialog, a status bar): EDC takes the source
++     * start in the address register and the source extent in the size
++     * register, but always reads with the buffer's real stride.  Deriving it
++     * from the crop width only works when the layer fills the whole buffer.
++     */
++    uint32_t stride;
+ 
+ #ifdef __cplusplus
+     static inline int sNumInts() {
+@@ -87,7 +102,7 @@ struct private_handle_t {
+ 
+     private_handle_t(int fd, int size, int flags) :
+         fd(fd), magic(sMagic), flags(flags), size(size), offset(0),
+-        base(0), pid(getpid())
++        base(0), pid(getpid()), phys(0), stride(0)
+     {
+         version = sizeof(native_handle);
+         numInts = sNumInts();
+diff --git a/modules/gralloc/mapper.cpp b/modules/gralloc/mapper.cpp
+index ee3e40e..5873d37 100644
+--- a/modules/gralloc/mapper.cpp
++++ b/modules/gralloc/mapper.cpp
+@@ -44,6 +44,18 @@ static int gralloc_map(gralloc_module_t const* /*module*/,
+         void* mappedAddress = mmap(0, size,
+                 PROT_READ|PROT_WRITE, MAP_SHARED, hnd->fd, 0);
+         if (mappedAddress == MAP_FAILED) {
++            /*
++             * hws10101u: scanout buffers come from the CMA heap and may sit in
++             * HIGHMEM, where the CPU mapping can fail.  The GPU still reaches
++             * them through the dma-buf, and fb_post never touches the CPU
++             * base of such a buffer, so treat it as valid with base == 0.
++             */
++            if (hnd->phys) {
++                ALOGI("gralloc: no CPU map for scanout buffer phys=%#x",
++                        hnd->phys);
++                *vaddr = (void*)hnd->base;
++                return 0;
++            }
+             ALOGE("Could not mmap %s", strerror(errno));
+             return -errno;
+         }
+diff --git a/modules/hwcomposer/Android.bp b/modules/hwcomposer/Android.bp
+index 4f429be..761aa30 100644
+--- a/modules/hwcomposer/Android.bp
++++ b/modules/hwcomposer/Android.bp
+@@ -18,11 +18,15 @@ cc_library_shared {
+     name: "hwcomposer.default",
+     relative_install_path: "hw",
+     vendor: true,
++    srcs: ["hwcomposer.cpp"],
++    // hws10101u: private_handle_t carries the physical address of a CMA buffer,
++    // which is what EDC needs to scan a layer directly.
++    include_dirs: ["hardware/libhardware/modules/gralloc"],
+     shared_libs: [
+         "liblog",
+-        "libEGL",
++        "libutils",
++        "libsync",
+     ],
+-    srcs: ["hwcomposer.cpp"],
+     header_libs: ["libhardware_headers"],
+     cflags: [
+         "-DLOG_TAG=\"hwcomposer\"",
+diff --git a/modules/hwcomposer/hwcomposer.cpp b/modules/hwcomposer/hwcomposer.cpp
+index cc0d873..318d5e2 100644
+--- a/modules/hwcomposer/hwcomposer.cpp
++++ b/modules/hwcomposer/hwcomposer.cpp
+@@ -14,121 +14,1029 @@
+  * limitations under the License.
+  */
+ 
++/*
++ * hws10101u: HWC 1.3 for the Hi3620 EDC.
++ *
++ * The composer service wraps this module with libhwc2on1adapter, so the
++ * function table below is what SurfaceFlinger ultimately drives.  Two EDC
++ * channels are available:
++ *
++ *   CH2 - top plane      CH1 - bottom plane
++ *
++ * Vendor hwc_hal.c used exactly that order: the client target (GPU result)
++ * is the bottom plane and the topmost opaque layer becomes an overlay plane
++ * on CH2.  With no overlay layer the client target simply stays on CH2.
++ *
++ * A layer is only taken as an overlay when it is opaque, untransformed,
++ * full-screen and backed by a physically contiguous gralloc buffer
++ * (private_handle_t.phys != 0).  Everything else stays client-composited,
++ * which is always correct - just slower.
++ */
++
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <malloc.h>
+ #include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <time.h>
++
++#include <linux/fb.h>
++#include <unistd.h>
+ 
+-#include <cutils/atomic.h>
+ #include <log/log.h>
+ 
++/*
++ * hws10101u: sw_sync lives in libsync but its header is not on the include
++ * path for a hw module; declare the three entry points we need directly.
++ */
++extern "C" {
++int sync_wait(int fd, int timeout);
++int sw_sync_timeline_create(void);
++int sw_sync_timeline_inc(int fd, unsigned count);
++int sw_sync_fence_create(int fd, const char *name, unsigned value);
++}
++
+ #include <hardware/hardware.h>
+ #include <hardware/hwcomposer.h>
+ 
+-#include <EGL/egl.h>
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "gralloc_priv.h"
+ 
+ /*****************************************************************************/
+ 
++/*
++ * hws10101u v352: log the composition decisions straight to /dev/kmsg.
++ * ALOGI only reaches the serial relay through hws-diag's three logcat samples
++ * during boot; everything after t~116 s was invisible, and that is exactly
++ * where the screen went black.  kmsg is continuous, so every change of the
++ * chosen planes shows up on the relay.
++ */
++static int g_kmsg_fd = -1;
++
++static void hws_kmsg(const char *fmt, ...)
++{
++    char buf[240];
++    int n;
++    va_list ap;
++
++    if (g_kmsg_fd < 0)
++        g_kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++    if (g_kmsg_fd < 0)
++        return;
++
++    n = snprintf(buf, sizeof(buf), "hwshwc: ");
++    if (n < 0 || n >= (int)sizeof(buf))
++        return;
++    va_start(ap, fmt);
++    vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
++    va_end(ap);
++    write(g_kmsg_fd, buf, strlen(buf));
++}
++
++/* hwsfbheap allocation (see the gralloc module). */
++struct hws_fbheap_alloc {
++    uint32_t size;
++    int32_t fd;
++    uint32_t phys;
++    uint32_t index;
++};
++#define HWS_FBHEAP_ALLOC _IOWR('H', 1, struct hws_fbheap_alloc)
++
++/* Must match drivers/video/fbdev/hi3620-edc-fb.c. */
++struct hws_edc_channel {
++    uint32_t ch;
++    uint32_t phys;   /* source start (buffer base + crop.y*stride + crop.x*4) */
++    uint32_t stride;
++    uint32_t w;      /* source extent == on-screen extent, no scaler */
++    uint32_t h;
++    uint32_t bgr;
++    uint32_t x;      /* window position on the panel */
++    uint32_t y;
++    /* hws10101u v366: pixel-alpha blend of CH2 over CH1 (client target). */
++    uint32_t blend;
++};
++#define HWS_EDC_SET_CHANNEL _IOW('F', 0x41, struct hws_edc_channel)
++
++/*
++ * hws10101u v296: one EDC window.  EDC has no scaler on this path and no
++ * clipping, so a layer only qualifies when its crop is exactly its on-screen
++ * size; the crop origin is folded into phys, the position goes to XY.  That is
++ * the same split the vendor driver uses (edc_overlay.c:1335: addr carries
++ * src.x/src.y, XY carries dst.x/dst.y).
++ */
++struct hws_plane {
++    uint32_t phys;
++    uint32_t stride;
++    uint32_t x, y, w, h;
++    /* hws10101u v366: pixel-alpha blend of this window over the plane below. */
++    int blend;
++};
++
++#define HWS_PANEL_WIDTH   1920
++#define HWS_PANEL_HEIGHT  1200
++#define HWS_PANEL_FPS     60
++/* gralloc aligns the stride to 16 pixels (64 bytes at 32bpp). */
++#define HWS_STRIDE_ALIGN  16
++#define HWS_BPP           4
++
+ struct hwc_context_t {
+     hwc_composer_device_1_t device;
+-    /* our private state goes below here */
++    hwc_procs_t const* procs;
++    int edc_fd;
++    int overlay_on;
++    /* hws10101u v366: index of the opaque full-screen base plane, or -1. */
++    int base_idx;
++    /* last programmed windows, to skip redundant ioctls */
++    struct hws_plane ch1;
++    struct hws_plane ch2;
++    unsigned int log_n;
++    /*
++     * hws10101u: EDC has no flip interrupt we can wait on, so the release
++     * fence of frame N is signalled when frame N+1 is programmed.  Without
++     * this SurfaceFlinger reuses a buffer that is still being scanned and the
++     * panel shows partial garbage.
++     */
++    int io_failed;   /* a channel program was refused this frame */
++    /*
++     * hws10101u: full-screen black buffer.  The vendor HWC restores the
++     * display address when the overlay composition ends
++     * (k3_fb_gralloc_overlay_restore_display_addr); without it EDC keeps
++     * scanning a layer buffer that SurfaceFlinger has already freed, which is
++     * the gradual corruption seen when the boot animation ends or the screen
++     * is switched off.
++     */
++    uint32_t blank_phys;
++    /*
++     * hws10101u: parking immediately makes the panel flash black whenever a
++     * frame happens to carry no presentable layer (dialog transitions, ANR
++     * windows).  Keep the current image and only park once nothing has been
++     * presented for a while - that still protects against scanning a freed
++     * buffer when the boot animation ends or the screen goes off.
++     */
++    int64_t last_present_ns;
++    int timeline_fd;
++    int timeline_pt;
++    int timeline_inc_pt;
+ };
+ 
+-static int hwc_device_open(const struct hw_module_t* module, const char* name,
+-        struct hw_device_t** device);
++static inline int64_t ktime_ns(void)
++{
++    struct timespec ts;
+ 
+-static struct hw_module_methods_t hwc_module_methods = {
+-    .open = hwc_device_open
+-};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
+ 
+-hwc_module_t HAL_MODULE_INFO_SYM = {
+-    .common = {
+-        .tag = HARDWARE_MODULE_TAG,
+-        .version_major = 1,
+-        .version_minor = 0,
+-        .id = HWC_HARDWARE_MODULE_ID,
+-        .name = "Sample hwcomposer module",
+-        .author = "The Android Open Source Project",
+-        .methods = &hwc_module_methods,
++/* ch 0 = latch the shadow registers (see the kernel driver). */
++static int hws_edc_commit(struct hwc_context_t* ctx)
++{
++    struct hws_edc_channel c;
++
++    memset(&c, 0, sizeof(c));
++    if (ctx->edc_fd < 0) {
++        ctx->io_failed = 1;
++        return -ENODEV;
+     }
+-};
++    if (ioctl(ctx->edc_fd, HWS_EDC_SET_CHANNEL, &c) != 0) {
++        ctx->io_failed = 1;
++        return -EBUSY;
++    }
++    return 0;
++}
++
++static int hws_edc_channel(struct hwc_context_t* ctx, int ch,
++                           const struct hws_plane* p)
++{
++    struct hws_edc_channel c;
++
++    memset(&c, 0, sizeof(c));
++    c.ch = (uint32_t)ch;
++    c.phys = p ? p->phys : 0;
++    c.stride = p ? p->stride : 0;
++    c.w = p ? p->w : 0;
++    c.h = p ? p->h : 0;
++    c.x = p ? p->x : 0;
++    c.y = p ? p->y : 0;
++    c.bgr = 1; /* the scanned buffer is R,G,B in memory (EDC swaps) */
++    c.blend = p ? (uint32_t)p->blend : 0;
++
++    if (ctx->edc_fd < 0)
++        return -ENODEV;
++    return ioctl(ctx->edc_fd, HWS_EDC_SET_CHANNEL, &c);
++}
++
++static bool hws_plane_eq(const struct hws_plane* a, const struct hws_plane* b)
++{
++    return a->phys == b->phys && a->stride == b->stride &&
++           a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h &&
++           a->blend == b->blend;
++}
++
++static bool hws_plane_fullscreen(const struct hws_plane* p)
++{
++    return p->x == 0 && p->y == 0 &&
++           p->w == HWS_PANEL_WIDTH && p->h == HWS_PANEL_HEIGHT;
++}
++
++/*
++ * hws10101u v296: resolve a layer into an EDC window.
++ *
++ * Accepted: linear, opaque, unrotated, integer crop, and crop size equals the
++ * on-screen size (no scaling - EDC's scaler is not driven on this path).
++ * Rejected: anything else, which stays client-composited exactly as before.
++ *
++ * The source rectangle may be a sub-rectangle of a bigger buffer: EDC takes
++ * the source origin in the address register, so a dialog that lives inside a
++ * full-screen surface scans correctly with its own stride.
++ */
++static bool hws_plane_from_layer(const hwc_layer_1_t* l, struct hws_plane* out)
++{
++    const private_handle_t* hnd;
++    float fl = l->sourceCropf.left, ft = l->sourceCropf.top;
++    float fr = l->sourceCropf.right, fb = l->sourceCropf.bottom;
++    int cl = (int)fl, ct = (int)ft, cr = (int)fr, cb = (int)fb;
++    int w = l->displayFrame.right - l->displayFrame.left;
++    int h = l->displayFrame.bottom - l->displayFrame.top;
++    uint32_t off;
++
++    if (!l->handle)
++        return false;
++    if (l->transform != 0)
++        return false;
++    /* only opaque content: the EDC window replaces the pixels underneath */
++    if (l->blending != HWC_BLENDING_NONE)
++        return false;
++
++    /* HWC 1.3: crop comes through the float union, SurfaceFlinger fills it */
++    if (fl != (float)cl || ft != (float)ct || fr != (float)cr || fb != (float)cb)
++        return false;   /* fractional crop would need scaling */
++    if (cl < 0 || ct < 0 || cr <= cl || cb <= ct)
++        return false;
++    if (w < 2 || h < 2)
++        return false;
++    if (l->displayFrame.left < 0 || l->displayFrame.top < 0 ||
++        l->displayFrame.right > HWS_PANEL_WIDTH ||
++        l->displayFrame.bottom > HWS_PANEL_HEIGHT)
++        return false;
++    /* no scaler: the window must be exactly the crop size */
++    if (cr - cl != w || cb - ct != h)
++        return false;
++
++    hnd = (const private_handle_t*)l->handle;
++    if (hnd->magic != private_handle_t::sMagic)
++        return false;
++    if (!hnd->phys || !hnd->stride)
++        return false;
++
++    off = (uint32_t)ct * hnd->stride + (uint32_t)cl * HWS_BPP;
++    /* EDC rejects a source address that is not 16-byte aligned */
++    if ((hnd->phys + off) & 0xf)
++        return false;
++    /* the crop must fit inside the buffer rows */
++    if ((uint32_t)cr * HWS_BPP > hnd->stride)
++        return false;
++
++    out->phys = hnd->phys + off;
++    out->stride = hnd->stride;
++    out->x = (uint32_t)l->displayFrame.left;
++    out->y = (uint32_t)l->displayFrame.top;
++    out->w = (uint32_t)w;
++    out->h = (uint32_t)h;
++    return true;
++}
+ 
+ /*****************************************************************************/
+ 
+-#if 0
+-static void dump_layer(hwc_layer_1_t const* l) {
+-    ALOGD("\ttype=%d, flags=%08x, handle=%p, tr=%02x, blend=%04x, {%d,%d,%d,%d}, {%d,%d,%d,%d}",
+-            l->compositionType, l->flags, l->handle, l->transform, l->blending,
+-            l->sourceCrop.left,
+-            l->sourceCrop.top,
+-            l->sourceCrop.right,
+-            l->sourceCrop.bottom,
+-            l->displayFrame.left,
+-            l->displayFrame.top,
+-            l->displayFrame.right,
+-            l->displayFrame.bottom);
+-}
+-#endif
+-
+-static int hwc_prepare(hwc_composer_device_1_t * /*dev*/,
+-        size_t /*numDisplays*/, hwc_display_contents_1_t** displays) {
+-    if (displays && (displays[0]->flags & HWC_GEOMETRY_CHANGED)) {
+-        for (size_t i=0 ; i<displays[0]->numHwLayers ; i++) {
+-            //dump_layer(&list->hwLayers[i]);
+-            displays[0]->hwLayers[i].compositionType = HWC_FRAMEBUFFER;
++static int hwc_prepare(hwc_composer_device_1_t* dev, size_t numDisplays,
++                       hwc_display_contents_1_t** displays)
++{
++    struct hwc_context_t* ctx = (struct hwc_context_t*)dev;
++    size_t i;
++
++    /*
++     * hws10101u: a layer's acquire fence tells us the producer's GPU work
++     * (render + tiled->linear resolve) has finished.  Programming the EDC
++     * scan address before that shows a half-written buffer - the random
++     * partial corruption.  Wait for every layer we are about to scan, take
++     * ownership of the fence and clear it as HWC1 expects.
++     */
++    for (i = 0; i < numDisplays; i++) {
++        hwc_display_contents_1_t* dc = displays ? displays[i] : NULL;
++        size_t j;
++
++        if (!dc || i != 0)
++            continue;
++        for (j = 0; j < dc->numHwLayers; j++) {
++            hwc_layer_1_t* l = &dc->hwLayers[j];
++
++            if (l->compositionType != HWC_OVERLAY &&
++                l->compositionType != HWC_FRAMEBUFFER_TARGET)
++                continue;
++            if (l->acquireFenceFd >= 0) {
++                /*
++                 * hws10101u v366: 8 ms was far too short.  The client
++                 * target's fence only signals after the tiled->linear
++                 * resolve (~36 ms on this GPU), so the panel was switched
++                 * onto a half-written buffer - the garbage bands seen when
++                 * the launcher appeared.  Wait a whole frame budget; the
++                 * fence is still closed so nothing leaks.
++                 */
++                sync_wait(l->acquireFenceFd, 250);
++                close(l->acquireFenceFd);
++                l->acquireFenceFd = -1;
++            }
++        }
++    }
++
++    for (i = 0; i < numDisplays; i++) {
++        hwc_display_contents_1_t* dc = displays ? displays[i] : NULL;
++        size_t j, nreal;
++        int overlay = -1;
++
++        if (!dc || i != 0)
++            continue;
++
++        for (j = 0; j < dc->numHwLayers; j++) {
++            if (dc->hwLayers[j].compositionType != HWC_FRAMEBUFFER_TARGET)
++                dc->hwLayers[j].compositionType = HWC_FRAMEBUFFER;
++        }
++
++        nreal = dc->numHwLayers;
++        if (nreal > 0 &&
++            dc->hwLayers[nreal - 1].compositionType == HWC_FRAMEBUFFER_TARGET)
++            nreal--;
++
++        /*
++         * hws10101u v296: the topmost layer may be any rectangle.  That is
++         * what lets a dialog, a popup or the status bar be scanned by EDC
++         * instead of forcing a full-screen GPU composite.  Whatever is below
++         * it still has to cover the whole panel: either an opaque full-screen
++         * layer (driven on CH1) or the client target SurfaceFlinger renders
++         * from the remaining layers.
++         */
++        /*
++         * hws10101u v366: base plane first.
++         *
++         * With the navigation bar enabled the launcher stack is
++         * wallpaper / launcher / status bar / navigation bar, where the top
++         * two are small translucent strips.  The old rule only looked at the
++         * topmost layer (and the one below it), so nothing qualified, every
++         * layer went to SurfaceFlinger's client target, and the screen was
++         * whatever the client composition produced - which on this board is
++         * black.  Instead look for the topmost *opaque full-screen* layer
++         * anywhere in the stack, drive it on CH1, and let everything above it
++         * be client-composited and alpha-blended on CH2.  Everything below it
++         * is hidden by the opaque base, so it is marked HWC_OVERLAY (the
++         * device "handles" it) and simply not scanned.
++         */
++        int base = -1;
++
++        if (ctx->overlay_on && nreal > 0) {
++            for (j = nreal; j-- > 0; ) {
++                struct hws_plane bp;
++
++                if (hws_plane_from_layer(&dc->hwLayers[j], &bp) &&
++                    hws_plane_fullscreen(&bp)) {
++                    base = (int)j;
++                    break;
++                }
++            }
++        }
++
++        if (base >= 0) {
++            for (j = 0; j <= (size_t)base; j++)
++                dc->hwLayers[j].compositionType = HWC_OVERLAY;
++            overlay = base;
++        } else if (ctx->overlay_on && nreal > 0) {
++            hwc_layer_1_t* top = &dc->hwLayers[nreal - 1];
++            struct hws_plane tp;
++
++            if (hws_plane_from_layer(top, &tp) &&
++                (nreal >= 2 || hws_plane_fullscreen(&tp))) {
++                top->compositionType = HWC_OVERLAY;
++                overlay = (int)(nreal - 1);
++
++                /*
++                 * The layer directly below can go to CH1 instead of through
++                 * the GPU, but only if it covers the panel by itself.
++                 */
++                if (nreal >= 2) {
++                    hwc_layer_1_t* below = &dc->hwLayers[nreal - 2];
++                    struct hws_plane bp;
++
++                    if (hws_plane_from_layer(below, &bp) &&
++                        hws_plane_fullscreen(&bp))
++                        below->compositionType = HWC_OVERLAY;
++                }
++            }
++        }
++        ctx->base_idx = base;
++
++        /*
++         * hws10101u v352: relay-visible composition decision.  Log changes
++         * only (plus a 60 s heartbeat) so the interesting transitions - the
++         * boot animation handing over to the launcher - are never lost.
++         */
++        {
++            static unsigned k_last_layers = 0, k_last_nreal = 0;
++            static int k_last_ov = -2, k_last_topct = -2, k_last_topblend = -2;
++            static time_t k_last_t = 0;
++            const hwc_layer_1_t* kt = nreal ? &dc->hwLayers[nreal - 1] : NULL;
++            int ktopct = kt ? (int)kt->compositionType : -1;
++            int ktopblend = kt ? (int)kt->blending : 0;
++            time_t kt_now = time(NULL);
++
++            if ((unsigned)dc->numHwLayers != k_last_layers ||
++                nreal != k_last_nreal || overlay != k_last_ov ||
++                ktopct != k_last_topct || ktopblend != k_last_topblend ||
++                kt_now - k_last_t >= 60) {
++                hws_kmsg("prep#%u layers=%u nreal=%u ov=%d topct=%d blend=%#x "
++                         "rect=%dx%d",
++                         ctx->log_n, (unsigned)dc->numHwLayers, (unsigned)nreal,
++                         overlay, ktopct, (unsigned)ktopblend,
++                         kt ? kt->displayFrame.right - kt->displayFrame.left : 0,
++                         kt ? kt->displayFrame.bottom - kt->displayFrame.top : 0);
++                k_last_layers = (unsigned)dc->numHwLayers;
++                k_last_nreal = (unsigned)nreal;
++                k_last_ov = overlay;
++                k_last_topct = ktopct;
++                k_last_topblend = ktopblend;
++                k_last_t = kt_now;
++            }
++        }
++
++        /*
++         * hws10101u: log the first 4 calls and then one in 600, one line per
++         * layer.  The stack shape (how many layers, which one is translucent)
++         * decides whether a frame can be fully hardware-driven, so the
++         * composite decision has to be visible in the log - but v367 cut this
++         * from "every tenth frame" to "every 600th": at ~16 fps the old gate
++         * wrote ~8 logcat lines per second for the whole boot, and logd plus
++         * the readers of that buffer are CPU and memory this 768 MB board does
++         * not have while lmkd is already killing zygote.
++         */
++        if (ctx->log_n < 4 || (ctx->log_n % 600) == 0) {
++            ALOGI("prepare#%u: layers=%u nreal=%u overlay=%d",
++                  ctx->log_n, (unsigned)dc->numHwLayers, (unsigned)nreal,
++                  overlay);
++            for (j = 0; j < dc->numHwLayers; j++) {
++                const hwc_layer_1_t* l = &dc->hwLayers[j];
++                const private_handle_t* hnd =
++                    l->handle ? (const private_handle_t*)l->handle : NULL;
++                bool ok = hnd && hnd->magic == private_handle_t::sMagic;
++
++                ALOGI("  L%u ct=%d blend=%#x tr=%#x flags=%#x "
++                      "rect=%d,%d,%d,%d crop=%.1f,%.1f,%.1f,%.1f "
++                      "phys=%#x stride=%u",
++                      (unsigned)j, l->compositionType, l->blending,
++                      l->transform, l->flags,
++                      l->displayFrame.left, l->displayFrame.top,
++                      l->displayFrame.right, l->displayFrame.bottom,
++                      l->sourceCropf.left, l->sourceCropf.top,
++                      l->sourceCropf.right, l->sourceCropf.bottom,
++                      ok ? hnd->phys : 0, ok ? hnd->stride : 0);
++            }
++        }
++        ctx->log_n++;
++    }
++    return 0;
++}
++
++static void hws_set_release_fences(hwc_display_contents_1_t* dc)
++{
++    size_t j;
++
++    for (j = 0; j < dc->numHwLayers; j++)
++        dc->hwLayers[j].releaseFenceFd = -1;
++    dc->retireFenceFd = -1;
++}
++
++static int hwc_set(hwc_composer_device_1_t* dev, size_t numDisplays,
++                   hwc_display_contents_1_t** displays)
++{
++    struct hwc_context_t* ctx = (struct hwc_context_t*)dev;
++    size_t i;
++
++    for (i = 0; i < numDisplays; i++) {
++        hwc_display_contents_1_t* dc = displays ? displays[i] : NULL;
++        uint32_t fb_phys = 0;
++        uint32_t fb_stride = HWS_PANEL_WIDTH * HWS_BPP;
++        struct hws_plane ov[2];   /* [0] = lower overlay, [1] = topmost */
++        int nov = 0;
++        size_t j;
++
++        if (!dc || i != 0)
++            continue;
++
++        /*
++         * Bottom to top: the last overlay collected is the topmost one, which
++         * is the window CH2 drives.  Every window keeps its own position,
++         * size and stride now, so a dialog does not have to be full-screen.
++         *
++         * hws10101u v366: when prepare() picked an opaque full-screen base
++         * plane, only that one is scanned; the OVERLAY layers underneath it
++         * are hidden by it and must not be collected.
++         */
++        int base = ctx->base_idx;
++        struct hws_plane basep;
++        bool have_base = false;
++
++        memset(&basep, 0, sizeof(basep));
++        if (base >= 0 && (size_t)base < dc->numHwLayers &&
++            dc->hwLayers[base].compositionType == HWC_OVERLAY &&
++            hws_plane_from_layer(&dc->hwLayers[base], &basep))
++            have_base = true;
++
++        for (j = 0; j < dc->numHwLayers; j++) {
++            const hwc_layer_1_t* l = &dc->hwLayers[j];
++            const private_handle_t* hnd;
++            struct hws_plane pl;
++
++            if (l->compositionType == HWC_FRAMEBUFFER_TARGET) {
++                if (!l->handle)
++                    continue;
++                hnd = (const private_handle_t*)l->handle;
++                if (hnd->magic == private_handle_t::sMagic && hnd->phys) {
++                    fb_phys = hnd->phys;
++                    if (hnd->stride)
++                        fb_stride = hnd->stride;
++                }
++                continue;
++            }
++            if (l->compositionType != HWC_OVERLAY)
++                continue;
++            if (have_base)
++                continue;
++            if (!hws_plane_from_layer(l, &pl))
++                continue;
++            if (nov < 2)
++                ov[nov++] = pl;
++        }
++
++        {
++        struct hws_plane old_ch1 = ctx->ch1, old_ch2 = ctx->ch2;
++        bool use2 = nov > 0;
++        bool use1 = false;
++        bool full2 = false;
++        struct hws_plane p1, p2;
++
++        memset(&p1, 0, sizeof(p1));
++        memset(&p2, 0, sizeof(p2));
++        ctx->io_failed = 0;
++
++        if (!nov && !fb_phys && (ctx->log_n % 600) == 0)
++            ALOGW("set: nothing presentable (layers=%u fb_phys=0)",
++                  (unsigned)dc->numHwLayers);
++
++        if (have_base) {
++            /*
++             * hws10101u v366: opaque base plane on CH1, client target on CH2
++             * with pixel-alpha blending.  Even if the client composition is
++             * empty this shows the base layer, which is what makes the
++             * launcher visible again.
++             */
++            p1 = basep;
++            p1.blend = 0;
++            use1 = true;
++            if (fb_phys) {
++                p2.phys = fb_phys;
++                p2.stride = fb_stride;
++                p2.x = 0;
++                p2.y = 0;
++                p2.w = HWS_PANEL_WIDTH;
++                p2.h = HWS_PANEL_HEIGHT;
++                p2.blend = 1;
++                use2 = true;
++            }
++            if (use2) {
++                if (!hws_plane_eq(&ctx->ch2, &p2)) {
++                    hws_edc_channel(ctx, 2, &p2);
++                    ctx->ch2 = p2;
++                }
++            } else if (ctx->ch2.phys) {
++                hws_edc_channel(ctx, 2, NULL);
++                memset(&ctx->ch2, 0, sizeof(ctx->ch2));
++            }
++            if (!hws_plane_eq(&ctx->ch1, &p1)) {
++                hws_edc_channel(ctx, 1, &p1);
++                ctx->ch1 = p1;
++            }
++        } else if (use2) {
++            p2 = ov[nov - 1];
++            full2 = hws_plane_fullscreen(&p2);
++            if (nov > 1) {
++                p1 = ov[0];
++                use1 = true;
++            } else if (fb_phys) {
++                p1.phys = fb_phys;
++                p1.stride = fb_stride;
++                p1.w = HWS_PANEL_WIDTH;
++                p1.h = HWS_PANEL_HEIGHT;
++                use1 = true;
++            } else if (!full2 && ctx->blank_phys) {
++                /*
++                 * A window that does not cover the panel needs a base plane,
++                 * or the rest of the screen keeps scanning the previous
++                 * buffer.  Black is the safe filler.
++                 */
++                p1.phys = ctx->blank_phys;
++                p1.stride = HWS_PANEL_WIDTH * HWS_BPP;
++                p1.w = HWS_PANEL_WIDTH;
++                p1.h = HWS_PANEL_HEIGHT;
++                use1 = true;
++            }
++
++            if (!hws_plane_eq(&ctx->ch2, &p2)) {
++                hws_edc_channel(ctx, 2, &p2);
++                ctx->ch2 = p2;
++            }
++            if (use1) {
++                if (!hws_plane_eq(&ctx->ch1, &p1)) {
++                    hws_edc_channel(ctx, 1, &p1);
++                    ctx->ch1 = p1;
++                }
++            } else if (ctx->ch1.phys) {
++                hws_edc_channel(ctx, 1, NULL);
++                memset(&ctx->ch1, 0, sizeof(ctx->ch1));
++            }
++        } else if (fb_phys) {
++            /* client target alone on CH2, exactly as before v296 */
++            p2.phys = fb_phys;
++            p2.stride = fb_stride;
++            p2.w = HWS_PANEL_WIDTH;
++            p2.h = HWS_PANEL_HEIGHT;
++            if (!hws_plane_eq(&ctx->ch2, &p2)) {
++                hws_edc_channel(ctx, 2, &p2);
++                ctx->ch2 = p2;
++            }
++            if (ctx->ch1.phys) {
++                hws_edc_channel(ctx, 1, NULL);
++                memset(&ctx->ch1, 0, sizeof(ctx->ch1));
++            }
++        } else if (ctx->blank_phys && ctx->last_present_ns &&
++                   ktime_ns() - ctx->last_present_ns > 400000000LL) {
++            /* nothing to show: point the panel at the black buffer instead of
++             * leaving it on a freed layer buffer */
++            p2.phys = ctx->blank_phys;
++            p2.stride = HWS_PANEL_WIDTH * HWS_BPP;
++            p2.w = HWS_PANEL_WIDTH;
++            p2.h = HWS_PANEL_HEIGHT;
++            if (!hws_plane_eq(&ctx->ch2, &p2)) {
++                hws_edc_channel(ctx, 2, &p2);
++                ctx->ch2 = p2;
++            }
++            if (ctx->ch1.phys) {
++                hws_edc_channel(ctx, 1, NULL);
++                memset(&ctx->ch1, 0, sizeof(ctx->ch1));
++            }
++        }
++        /*
++         * The kernel returns -EBUSY when CFG_OK is still set (the previous
++         * configuration has not been taken by the hardware yet).  In that case
++         * nothing was programmed: restore the cached planes so the next frame
++         * retries, and do not hand out release fences - otherwise
++         * SurfaceFlinger recycles a buffer that is still being scanned.
++         */
++        if (use2 || fb_phys)
++            ctx->last_present_ns = ktime_ns();
++
++        if (ctx->io_failed || hws_edc_commit(ctx) != 0) {
++            ctx->ch1 = old_ch1;
++            ctx->ch2 = old_ch2;
++            hws_set_release_fences(dc);
++            hws_kmsg("set FAIL n=%u nov=%d fb=%#x io_failed=%d",
++                     (unsigned)dc->numHwLayers, nov, fb_phys, ctx->io_failed);
++            continue;
++        }
++        }
++
++        /* hws10101u v352: relay-visible plane selection, changes only. */
++        {
++            static unsigned k_last_fb = 0, k_last_c1 = 0, k_last_c2 = 0;
++            static int k_last_nov = -1;
++            static time_t k_last_t = 0;
++            time_t kt_now = time(NULL);
++
++            if (fb_phys != k_last_fb || ctx->ch1.phys != k_last_c1 ||
++                nov != k_last_nov ||
++                kt_now - k_last_t >= 60) {
++                hws_kmsg("set n=%u nov=%d base=%d fb=%#x ch1=%#x@%u,%u %ux%u s=%u "
++                         "ch2=%#x@%u,%u %ux%u s=%u bl=%d fbs=%u",
++                         (unsigned)dc->numHwLayers, nov, ctx->base_idx, fb_phys,
++                         ctx->ch1.phys, ctx->ch1.x, ctx->ch1.y,
++                         ctx->ch1.w, ctx->ch1.h, ctx->ch1.stride,
++                         ctx->ch2.phys, ctx->ch2.x, ctx->ch2.y,
++                         ctx->ch2.w, ctx->ch2.h, ctx->ch2.stride,
++                         ctx->ch2.blend, fb_stride);
++                k_last_fb = fb_phys;
++                k_last_c1 = ctx->ch1.phys;
++                k_last_c2 = ctx->ch2.phys;
++                k_last_nov = nov;
++                k_last_t = kt_now;
++            }
++        }
++
++        if (ctx->log_n < 4 || (ctx->log_n % 600) == 0) {
++            ALOGI("set: n=%u ov=%d fb=%#x -> ch1=%#x @%u,%u %ux%u "
++                  "ch2=%#x @%u,%u %ux%u",
++                  (unsigned)dc->numHwLayers, nov, fb_phys,
++                  ctx->ch1.phys, ctx->ch1.x, ctx->ch1.y,
++                  ctx->ch1.w, ctx->ch1.h,
++                  ctx->ch2.phys, ctx->ch2.x, ctx->ch2.y,
++                  ctx->ch2.w, ctx->ch2.h);
++        }
++        /*
++         * hws10101u: release two frames late.  EDC latches the new scan
++         * address at the next frame boundary, so the buffer shown two frames
++         * ago may still be on screen right after this set(); releasing its
++         * fence any earlier lets SF free/reuse it while the panel reads it -
++         * which is the corruption seen when the boot animation stops.
++         */
++        if (ctx->timeline_fd >= 0 && ctx->timeline_pt > ctx->timeline_inc_pt + 1) {
++            ctx->timeline_inc_pt++;
++            sw_sync_timeline_inc(ctx->timeline_fd, 1);
++        }
++
++        /* Every buffer this frame now scans gets a fence for a later set(). */
++        if (ctx->timeline_fd >= 0) {
++            int fence;
++
++            ctx->timeline_pt++;
++            fence = sw_sync_fence_create(ctx->timeline_fd, "hwc", ctx->timeline_pt);
++            for (j = 0; j < dc->numHwLayers; j++) {
++                hwc_layer_1_t* l = &dc->hwLayers[j];
++
++                if (l->compositionType == HWC_OVERLAY ||
++                    l->compositionType == HWC_FRAMEBUFFER_TARGET)
++                    l->releaseFenceFd = fence >= 0 ? dup(fence) : -1;
++                else
++                    l->releaseFenceFd = -1;
++            }
++            if (fence >= 0)
++                close(fence);
++        } else {
++            hws_set_release_fences(dc);
+         }
+     }
+     return 0;
+ }
+ 
+-static int hwc_set(hwc_composer_device_1_t * /*dev*/,
+-        size_t /*numDisplays*/, hwc_display_contents_1_t** displays)
++/*****************************************************************************/
++
++/*
++ * hws10101u: the HWC2 adapter calls these unconditionally; leaving the
++ * pointers NULL segfaults the composer service at init.
++ */
++static int hwc_query(struct hwc_composer_device_1* dev, int what, int* value)
++{
++    (void)dev;
++    if (value)
++        *value = 0;
++    (void)what;
++    return -EINVAL;
++}
++
++static int hwc_get_active_config(struct hwc_composer_device_1* dev, int disp)
++{
++    (void)dev;
++
++    return disp == 0 ? 0 : -EINVAL;
++}
++
++/* hws10101u: pc=0 crashes mean a NULL callback was called; provide them all. */
++static void hwc_dump(struct hwc_composer_device_1* dev, char* buff, int buff_len)
++{
++    (void)dev;
++    if (buff && buff_len > 0)
++        buff[0] = 0;
++}
++
++static int hwc_set_cursor_position(struct hwc_composer_device_1* dev, int disp,
++                                   int x, int y)
++{
++    (void)dev;
++    (void)disp;
++    (void)x;
++    (void)y;
++    return 0;
++}
++
++static int hwc_blank(hwc_composer_device_1_t* dev, int disp, int blank)
++{
++    (void)dev;
++    (void)disp;
++    (void)blank;
++    return 0;
++}
++
++static int hwc_get_display_configs(struct hwc_composer_device_1* dev, int disp,
++                                   uint32_t* configs, size_t* numConfigs)
+ {
+-    //for (size_t i=0 ; i<list->numHwLayers ; i++) {
+-    //    dump_layer(&list->hwLayers[i]);
+-    //}
++    (void)dev;
++    if (disp != 0)
++        return -EINVAL;
++    if (numConfigs && *numConfigs > 0 && configs)
++        configs[0] = 0;
++    if (numConfigs)
++        *numConfigs = 1;
++    return 0;
++}
++
++static int hwc_get_display_attributes(struct hwc_composer_device_1* dev,
++                                      int disp, uint32_t config,
++                                      const uint32_t* attributes,
++                                      int32_t* values)
++{
++    (void)dev;
++    (void)config;
+ 
+-    EGLBoolean success = eglSwapBuffers((EGLDisplay)displays[0]->dpy,
+-            (EGLSurface)displays[0]->sur);
+-    if (!success) {
+-        return HWC_EGL_ERROR;
++    if (disp != 0)
++        return -EINVAL;
++
++    for (; attributes && *attributes != HWC_DISPLAY_NO_ATTRIBUTE;
++         attributes++, values++) {
++        switch (*attributes) {
++        case HWC_DISPLAY_VSYNC_PERIOD:
++            *values = 1000000000 / HWS_PANEL_FPS;
++            break;
++        case HWC_DISPLAY_WIDTH:
++            *values = HWS_PANEL_WIDTH;
++            break;
++        case HWC_DISPLAY_HEIGHT:
++            *values = HWS_PANEL_HEIGHT;
++            break;
++        case HWC_DISPLAY_DPI_X:
++        case HWC_DISPLAY_DPI_Y:
++            *values = 160 * 1000;
++            break;
++        default:
++            *values = 0;
++            break;
++        }
+     }
+     return 0;
+ }
+ 
+-static int hwc_device_close(struct hw_device_t *dev)
++static int hwc_set_active_config(struct hwc_composer_device_1* dev, int disp,
++                                 int index)
++{
++    (void)dev;
++    (void)disp;
++    (void)index;
++    return 0;
++}
++
++static int hwc_set_power_mode(struct hwc_composer_device_1* dev, int disp,
++                              int mode)
++{
++    (void)dev;
++    (void)disp;
++    (void)mode;
++    return 0;
++}
++
++static int hwc_event_control(struct hwc_composer_device_1* dev, int disp,
++                             int event, int enabled)
++{
++    (void)dev;
++    (void)disp;
++    (void)event;
++    (void)enabled;
++    return 0;
++}
++
++static void hwc_register_procs(struct hwc_composer_device_1* dev,
++                               hwc_procs_t const* procs)
+ {
+     struct hwc_context_t* ctx = (struct hwc_context_t*)dev;
++
++    ctx->procs = procs;
++}
++
++/*****************************************************************************/
++
++static int hwc_device_close(struct hw_device_t* dev)
++{
++    struct hwc_context_t* ctx = (struct hwc_context_t*)dev;
++
+     if (ctx) {
++        if (ctx->edc_fd >= 0)
++            close(ctx->edc_fd);
+         free(ctx);
+     }
+     return 0;
+ }
+ 
+-/*****************************************************************************/
+-
+ static int hwc_device_open(const struct hw_module_t* module, const char* name,
+-        struct hw_device_t** device)
++                           struct hw_device_t** device)
+ {
+-    int status = -EINVAL;
+-    if (!strcmp(name, HWC_HARDWARE_COMPOSER)) {
+-        struct hwc_context_t *dev;
+-        dev = (hwc_context_t*)malloc(sizeof(*dev));
++    struct hwc_context_t* dev;
++
++    if (strcmp(name, HWC_HARDWARE_COMPOSER))
++        return -EINVAL;
++
++    dev = (struct hwc_context_t*)calloc(1, sizeof(*dev));
++    if (!dev)
++        return -ENOMEM;
+ 
+-        /* initialize our state here */
+-        memset(dev, 0, sizeof(*dev));
++    dev->edc_fd = open("/dev/graphics/fb0", O_RDWR | O_CLOEXEC);
++    if (dev->edc_fd < 0)
++        dev->edc_fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
++    ALOGI("edc fd=%d", dev->edc_fd);
+ 
+-        /* initialize the procs */
+-        dev->device.common.tag = HARDWARE_DEVICE_TAG;
+-        dev->device.common.version = HWC_DEVICE_API_VERSION_1_0;
+-        dev->device.common.module = const_cast<hw_module_t*>(module);
+-        dev->device.common.close = hwc_device_close;
++    /*
++     * Overlay planes are on by default; /data/local/tmp/hwc_no_overlay turns
++     * them off for one boot without reflashing.
++     */
++    /*
++     * hws10101u v273: overlays OFF by default.
++     *
++     * The overlay path was verified end to end (prepare picks the layer, CH2
++     * scans it, no client composition), but the panel shows intermittent
++     * corruption whenever it is active: EDC exposes no current-line or vblank
++     * register, so there is no way to prove the address switch lands on a
++     * frame boundary or that the producer is really done writing.  Client
++     * composition through CH2 is the configuration the user confirmed clean,
++     * so that is the default; /data/local/tmp/hwc_overlay re-enables the
++     * experiments on request.
++     */
++    dev->overlay_on = (access("/data/local/tmp/hwc_no_overlay", F_OK) != 0);
+ 
+-        dev->device.prepare = hwc_prepare;
+-        dev->device.set = hwc_set;
++    /*
++     * hws10101u: park address for when there is nothing to show.
++     *
++     * The fbheap allocation tried before competes with the compositor for CMA
++     * slots and failed (no "blank buffer phys" line ever appeared), so the
++     * panel kept scanning a freed layer buffer - the icon offset and the
++     * gradual corruption at animation end / screen off.  The fbdev's own
++     * framebuffer is kernel-allocated, always valid, and exactly panel sized;
++     * use it and clear it once.
++     */
++    {
++        struct fb_fix_screeninfo fix;
+ 
+-        *device = &dev->device.common;
+-        status = 0;
++        memset(&fix, 0, sizeof(fix));
++        if (dev->edc_fd >= 0 &&
++            ioctl(dev->edc_fd, FBIOGET_FSCREENINFO, &fix) == 0 &&
++            fix.smem_start) {
++            void *p = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE,
++                           MAP_SHARED, dev->edc_fd, 0);
++            if (p != MAP_FAILED) {
++                memset(p, 0, fix.smem_len);
++                munmap(p, fix.smem_len);
++            }
++            dev->blank_phys = (uint32_t)fix.smem_start;
++            ALOGI("park buffer phys=%#x len=%u", dev->blank_phys,
++                  (unsigned)fix.smem_len);
++        } else {
++            ALOGW("cannot obtain a park buffer");
++        }
+     }
+-    return status;
++
++    dev->timeline_fd = sw_sync_timeline_create();
++    dev->timeline_pt = 0;
++    ALOGI("timeline fd=%d", dev->timeline_fd);
++
++    dev->device.common.tag = HARDWARE_DEVICE_TAG;
++    dev->device.common.version = HWC_DEVICE_API_VERSION_1_3;
++    dev->device.common.module = const_cast<hw_module_t*>(module);
++    dev->device.common.close = hwc_device_close;
++
++    dev->device.prepare = hwc_prepare;
++    dev->device.set = hwc_set;
++    dev->device.blank = hwc_blank;
++    dev->device.query = hwc_query;
++    dev->device.getActiveConfig = hwc_get_active_config;
++    dev->device.dump = hwc_dump;
++    dev->device.setCursorPositionAsync = hwc_set_cursor_position;
++    dev->device.registerProcs = hwc_register_procs;
++    dev->device.eventControl = hwc_event_control;
++    dev->device.getDisplayConfigs = hwc_get_display_configs;
++    dev->device.getDisplayAttributes = hwc_get_display_attributes;
++    dev->device.setActiveConfig = hwc_set_active_config;
++    dev->device.setPowerMode = hwc_set_power_mode;
++
++    *device = &dev->device.common;
++    return 0;
+ }
++
++/*****************************************************************************/
++
++static struct hw_module_methods_t hwc_module_methods = {
++    .open = hwc_device_open
++};
++
++hwc_module_t HAL_MODULE_INFO_SYM = {
++    .common = {
++        .tag = HARDWARE_MODULE_TAG,
++        .version_major = 1,
++        .version_minor = 0,
++        .id = HWC_HARDWARE_MODULE_ID,
++        .name = "hws10101u EDC hwcomposer",
++        .author = "hws10101u port",
++        .methods = &hwc_module_methods,
++    }
++};

@@ -1,0 +1,806 @@
+diff --git a/include/drm-uapi/etnaviv_drm.h b/include/drm-uapi/etnaviv_drm.h
+index 09d0df8..0f480e1 100644
+--- a/include/drm-uapi/etnaviv_drm.h
++++ b/include/drm-uapi/etnaviv_drm.h
+@@ -184,10 +184,11 @@ struct drm_etnaviv_gem_submit_pmr {
+ #define ETNA_SUBMIT_FENCE_FD_IN         0x0002
+ #define ETNA_SUBMIT_FENCE_FD_OUT        0x0004
+ #define ETNA_SUBMIT_SOFTPIN             0x0008
++#define ETNA_SUBMIT_HWS_RESOLVE          0x0010
+ #define ETNA_SUBMIT_FLAGS		(ETNA_SUBMIT_NO_IMPLICIT | \
+ 					 ETNA_SUBMIT_FENCE_FD_IN | \
+ 					 ETNA_SUBMIT_FENCE_FD_OUT| \
+-					 ETNA_SUBMIT_SOFTPIN)
++					 ETNA_SUBMIT_SOFTPIN | 					 ETNA_SUBMIT_HWS_RESOLVE)
+ #define ETNA_PIPE_3D      0x00
+ #define ETNA_PIPE_2D      0x01
+ #define ETNA_PIPE_VG      0x02
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index 2b75dfa..37e3fa0 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -38,6 +38,7 @@
+ #include <sync/sync.h>
+ #include <sys/types.h>
+ #include <drm-uapi/drm_fourcc.h>
++#include <android/log.h>
+ 
+ #include "util/os_file.h"
+ 
+@@ -283,8 +284,9 @@ droid_create_image_from_prime_fds(_EGLDisplay *disp,
+    int fds[3];
+ 
+    num_fds = get_native_buffer_fds(buf, fds);
+-   if (num_fds == 0)
++   if (num_fds == 0) {
+       return NULL;
++   }
+ 
+    if (is_yuv(buf->format)) {
+       __DRIimage *image;
+@@ -320,15 +322,19 @@ droid_create_image_from_prime_fds(_EGLDisplay *disp,
+       return NULL;
+    }
+ 
+-   return dri2_dpy->image->createImageFromDmaBufs(dri2_dpy->dri_screen,
+-      buf->width, buf->height, fourcc,
+-      fds, num_fds, pitches, offsets,
+-      EGL_ITU_REC601_EXT,
+-      EGL_YUV_NARROW_RANGE_EXT,
+-      EGL_YUV_CHROMA_SITING_0_EXT,
+-      EGL_YUV_CHROMA_SITING_0_EXT,
+-      &error,
+-      NULL);
++   {
++      __DRIimage *img;
++      img = dri2_dpy->image->createImageFromDmaBufs(dri2_dpy->dri_screen,
++         buf->width, buf->height, fourcc,
++         fds, num_fds, pitches, offsets,
++         EGL_ITU_REC601_EXT,
++         EGL_YUV_NARROW_RANGE_EXT,
++         EGL_YUV_CHROMA_SITING_0_EXT,
++         EGL_YUV_CHROMA_SITING_0_EXT,
++         &error,
++         NULL);
++      return img;
++   }
+ }
+ 
+ /* More recent CrOS gralloc has a perform op that fills out the struct below
+diff --git a/src/etnaviv/drm/etnaviv_cmd_stream.c b/src/etnaviv/drm/etnaviv_cmd_stream.c
+index 0c12bfe..6dcd6b9 100644
+--- a/src/etnaviv/drm/etnaviv_cmd_stream.c
++++ b/src/etnaviv/drm/etnaviv_cmd_stream.c
+@@ -27,6 +27,10 @@
+ #include <assert.h>
+ #include <stdlib.h>
+ 
++#if defined(__ANDROID__)
++#include <android/log.h>
++#endif
++
+ #include "etnaviv_drmif.h"
+ #include "etnaviv_priv.h"
+ 
+@@ -207,6 +211,12 @@ static uint32_t bo2idx(struct etna_cmd_stream *stream, struct etna_bo *bo,
+ 
+ void etna_cmd_stream_flush(struct etna_cmd_stream *stream, int in_fence_fd,
+ 		int *out_fence_fd)
++{
++	etna_cmd_stream_flush_tagged(stream, in_fence_fd, out_fence_fd, 0);
++}
++
++void etna_cmd_stream_flush_tagged(struct etna_cmd_stream *stream, int in_fence_fd,
++		int *out_fence_fd, unsigned hws_flags)
+ {
+ 	struct etna_cmd_stream_priv *priv = etna_cmd_stream_priv(stream);
+ 	int ret, id = priv->pipe->id;
+@@ -230,19 +240,40 @@ void etna_cmd_stream_flush(struct etna_cmd_stream *stream, int in_fence_fd,
+ 		req.fence_fd = in_fence_fd;
+ 	}
+ 
+-	if (out_fence_fd)
++	if (out_fence_fd) {
+ 		req.flags |= ETNA_SUBMIT_FENCE_FD_OUT;
++		/*
++		 * hws10101u A1: the kernel only writes args->fence_fd back on the
++		 * success path, so on a failed submit this field keeps its
++		 * initialiser value.  With a plain zero-initialised struct that
++		 * is fd 0, which userspace then treats as a valid out fence and
++		 * closes: "fdsan: attempted to close file descriptor 0" aborted
++		 * com.android.settings' RenderThread on every first frame.
++		 * Start from -1 so a failed ioctl can never manufacture fd 0.
++		 */
++		req.fence_fd = -1;
++	}
+ 
+ 	if (gpu->dev->use_softpin)
+ 		req.flags |= ETNA_SUBMIT_SOFTPIN;
+ 
++	/* hws10101u v247: private diagnostic tag (resolve vs draw). */
++	req.flags |= hws_flags;
++
+ 	ret = drmCommandWriteRead(gpu->dev->fd, DRM_ETNAVIV_GEM_SUBMIT,
+ 			&req, sizeof(req));
+ 
+-	if (ret)
+-		ERROR_MSG("submit failed: %d (%s)", ret, strerror(errno));
+-	else
++	if (ret) {
++		/* hws10101u A1: make the failure visible outside ETNA_DEBUG. */
++		__android_log_print(ANDROID_LOG_WARN, "etnaviv",
++				    "submit failed: %d (%s) flags=0x%x bos=%u relocs=%u%s",
++				    errno, strerror(errno), req.flags,
++				    req.nr_bos, req.nr_relocs,
++				    (req.flags & ETNA_SUBMIT_FENCE_FD_OUT) ?
++				    " out-fence" : "");
++	} else {
+ 		priv->last_timestamp = req.fence;
++	}
+ 
+ 	for (uint32_t i = 0; i < priv->nr_bos; i++) {
+ 		struct etna_bo *bo = priv->bos[i];
+@@ -257,7 +288,7 @@ void etna_cmd_stream_flush(struct etna_cmd_stream *stream, int in_fence_fd,
+ 	}
+ 
+ 	if (out_fence_fd)
+-		*out_fence_fd = req.fence_fd;
++		*out_fence_fd = ret ? -1 : req.fence_fd;
+ 
+ 	stream->offset = 0;
+ 	priv->submit.nr_bos = 0;
+diff --git a/src/etnaviv/drm/etnaviv_drmif.h b/src/etnaviv/drm/etnaviv_drmif.h
+index 867d22d..56f1b13 100644
+--- a/src/etnaviv/drm/etnaviv_drmif.h
++++ b/src/etnaviv/drm/etnaviv_drmif.h
+@@ -147,6 +147,13 @@ void etna_cmd_stream_del(struct etna_cmd_stream *stream);
+ uint32_t etna_cmd_stream_timestamp(struct etna_cmd_stream *stream);
+ void etna_cmd_stream_flush(struct etna_cmd_stream *stream, int in_fence_fd,
+ 			    int *out_fence_fd);
++/* hws10101u: private diagnostic submit tag (see the kernel UAPI). */
++#ifndef ETNA_SUBMIT_HWS_RESOLVE
++#define ETNA_SUBMIT_HWS_RESOLVE 0x0010
++#endif
++/* hws10101u: extra submit flags (e.g. ETNA_SUBMIT_HWS_RESOLVE). */
++void etna_cmd_stream_flush_tagged(struct etna_cmd_stream *stream, int in_fence_fd,
++			    int *out_fence_fd, unsigned hws_flags);
+ void etna_cmd_stream_force_flush(struct etna_cmd_stream *stream);
+ 
+ static inline uint32_t etna_cmd_stream_avail(struct etna_cmd_stream *stream)
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_blt.c b/src/gallium/drivers/etnaviv/etnaviv_blt.c
+index ec76202..e2d4478 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_blt.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_blt.c
+@@ -488,6 +488,17 @@ etna_try_blt_blit(struct pipe_context *pctx,
+       op.dest.tiling = dst->layout;
+       for (unsigned x=0; x<4; ++x)
+          op.dest.swizzle[x] = x;
++      /*
++       * hws10101u: the panel/EDC scans B,G,R,A while Android buffers are
++       * R,G,B,A.  This blit resolves the hidden tiled render target back into
++       * the linear scanout buffer, which makes it the cheapest place for the
++       * channel swap.  GC4000 has the BLT engine, so this is the path that
++       * actually runs (the RS swap_rb in etnaviv_rs.c is the fallback).
++       */
++      if (etna_context(pctx)->hws_swap_rb) {
++         op.dest.swizzle[0] = 2; /* dest R <- source B */
++         op.dest.swizzle[2] = 0; /* dest B <- source R */
++      }
+ 
+       op.dest_x = blit_info->dst.box.x;
+       op.dest_y = blit_info->dst.box.y;
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_clear_blit.c b/src/gallium/drivers/etnaviv/etnaviv_clear_blit.c
+index 3ccfc67..a927ea9 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_clear_blit.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_clear_blit.c
+@@ -126,6 +126,10 @@ etna_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
+ {
+    struct etna_context *ctx = etna_context(pctx);
+ 
++   /* hws10101u: a clear is a write to the target, so it is damage too. */
++   etna_hws_damage(ctx, (int)dstx, (int)dsty, (int)(dstx + width),
++                   (int)(dsty + height));
++
+    /* XXX could fall back to RS when target area is full screen / resolveable
+     * and no TS. */
+    etna_blit_save_state(ctx);
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_context.c b/src/gallium/drivers/etnaviv/etnaviv_context.c
+index 9c334a4..3ba579d 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_context.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_context.c
+@@ -38,6 +38,15 @@
+ #include "etnaviv_rasterizer.h"
+ #include "etnaviv_resource.h"
+ #include "etnaviv_screen.h"
++
++/* hws10101u v247: kmsg counters (see hws_ctx_stats below). */
++#include <fcntl.h>
++#include <stdio.h>
++#include <sys/prctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "util/format/u_format.h"
+ #include "etnaviv_shader.h"
+ #include "etnaviv_state.h"
+ #include "etnaviv_surface.h"
+@@ -57,6 +66,22 @@
+ 
+ #include "hw/common.xml.h"
+ 
++/*
++ * hws10101u v247: compositor-side counters.
++ *
++ * Printed once a second to /dev/kmsg (the installer relaxes it to 0666):
++ * how often the client-target resolve runs, how many bytes it copies, and
++ * how many pixels the compositor actually asks the GPU to fill.  Together
++ * with the kernel's resolve/draw service-time split this shows whether the
++ * frame cost is drawing or the resolve copy.
++ */
++static unsigned long hws_flushes, hws_resolves, hws_draws;
++static unsigned long long hws_px, hws_rbytes, hws_last_print_ns;
++static unsigned hws_rw, hws_rh, hws_rstride, hws_rfmt;
++static int hws_rlay = -1, hws_slay = -1;
++static int hws_kmsg_fd = -1;
++static int hws_kmsg_tried;
++
+ static inline void
+ etna_emit_nop_with_data(struct etna_cmd_stream *stream, uint32_t value)
+ {
+@@ -364,6 +389,16 @@ etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info)
+    /* First, sync state, then emit DRAW_PRIMITIVES or DRAW_INDEXED_PRIMITIVES */
+    etna_emit_state(ctx);
+ 
++   /* hws10101u v247: the clip rect is the fill this draw actually covers. */
++   hws_draws++;
++   if (ctx->clipping.maxx > ctx->clipping.minx &&
++       ctx->clipping.maxy > ctx->clipping.miny) {
++      hws_px += (unsigned long long)(ctx->clipping.maxx - ctx->clipping.minx) *
++                (ctx->clipping.maxy - ctx->clipping.miny);
++      etna_hws_damage(ctx, (int)ctx->clipping.minx, (int)ctx->clipping.miny,
++                      (int)ctx->clipping.maxx, (int)ctx->clipping.maxy);
++   }
++
+    if (screen->specs.halti >= 2) {
+       /* On HALTI2+ (GC3000 and higher) only use instanced drawing commands, as the blob does */
+       etna_draw_instanced(ctx->stream, info->index_size, draw_mode, info->instance_count,
+@@ -463,6 +498,146 @@ etna_reset_gpu_state(struct etna_context *ctx)
+    ctx->dirty_sampler_views = ~0L;
+ }
+ 
++/*
++ * hws10101u: Android's RenderEngine draws into SurfaceFlinger's client target
++ * through an FBO whose colour attachment is an imported LINEAR dma-buf.
++ * etnaviv cannot render into linear surfaces: etna_create_surface() redirects
++ * the surface to a hidden tiled "render" resource and the copy back to the
++ * linear buffer normally happens in pipe->flush_resource().  The Android EGL
++ * FBO path never calls that hook (only the DRI swap paths do), so the
++ * compositor keeps copying an untouched, black buffer to the panel.
++ *
++ * Resolve every linear colour target of the current framebuffer before the
++ * command stream is submitted, so the dma-buf the HWC fb_post reads really
++ * contains this frame.
++ */
++
++
++static void
++hws_ctx_stats(struct etna_context *ctx)
++{
++   struct timespec ts;
++   unsigned long long now;
++   char line[256], comm[17] = "";
++   int n;
++
++   (void)ctx;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   now = (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++   if (!hws_last_print_ns) {
++      hws_last_print_ns = now;
++      return;
++   }
++   if (now - hws_last_print_ns < 1000000000ull)
++      return;
++   hws_last_print_ns = now;
++
++   if (!hws_kmsg_tried) {
++      hws_kmsg_tried = 1;
++      hws_kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++   }
++   if (hws_kmsg_fd < 0)
++      return;
++
++   prctl(PR_GET_NAME, comm, 0, 0, 0);
++   n = snprintf(line, sizeof(line),
++                "HWSCTX pid=%d comm=%s fl=%lu dr=%lu px=%llu res=%lu rb=%llu "
++                "rw=%u rh=%u rs=%u rf=%s rlay=%d slay=%d\n",
++                getpid(), comm, hws_flushes, hws_draws, hws_px, hws_resolves,
++                hws_rbytes, hws_rw, hws_rh, hws_rstride,
++                util_format_name(hws_rfmt), hws_rlay, hws_slay);
++   if (n > 0 && write(hws_kmsg_fd, line, n) < 0)
++      ; /* kmsg not writable: leave the counters running, nothing else to do */
++}
++
++void etna_hws_damage(struct etna_context *ctx, int x0, int y0, int x1, int y1)
++{
++   if (!ctx->hws_damage_valid) {
++      ctx->hws_damage_minx = x0;
++      ctx->hws_damage_miny = y0;
++      ctx->hws_damage_maxx = x1;
++      ctx->hws_damage_maxy = y1;
++      ctx->hws_damage_valid = true;
++      return;
++   }
++   if (x0 < ctx->hws_damage_minx) ctx->hws_damage_minx = x0;
++   if (y0 < ctx->hws_damage_miny) ctx->hws_damage_miny = y0;
++   if (x1 > ctx->hws_damage_maxx) ctx->hws_damage_maxx = x1;
++   if (y1 > ctx->hws_damage_maxy) ctx->hws_damage_maxy = y1;
++}
++
++static unsigned
++etna_resolve_linear_targets(struct pipe_context *pctx)
++{
++   struct etna_context *ctx = etna_context(pctx);
++   unsigned done = 0;
++
++   if (ctx->resolving)
++      return 0;
++
++   ctx->resolving = true;
++
++   for (unsigned i = 0; i < ctx->framebuffer_s.nr_cbufs; i++) {
++      struct pipe_surface *surf = ctx->framebuffer_s.cbufs[i];
++      struct etna_surface *cbuf;
++      struct etna_resource *rsc, *render;
++
++      if (!surf)
++         continue;
++
++      cbuf = etna_surface(surf);
++      if (!cbuf->prsc)
++         continue;
++
++      rsc = etna_resource(cbuf->prsc);
++      if (!rsc->render)
++         continue;
++
++      render = etna_resource(rsc->render);
++      if (!etna_resource_older(rsc, render))
++         continue;
++
++      /*
++       * hws10101u: no channel swap here.  The panel colour order is handled by
++       * the display controller's own BGR bit (hi3620-edc-fb.c, module param
++       * bgr=1), which costs nothing and works for both the zero-copy scanout
++       * path and the older CPU-copy fallback.  ctx->hws_swap_rb stays false;
++       * the RS/BLT swap support is kept for hardware that needs it.
++       */
++      /*
++       * hws10101u v365: always resolve the whole target.
++       *
++       * The damage-based partial copy was wrong for SurfaceFlinger's
++       * RenderEngine: it only ever recorded ctx->clipping, and a draw without
++       * a scissor leaves that at the previous (small) rectangle, so the
++       * client target ended up with only one band resolved and the rest of
++       * the screen stayed at the black the heap zeroed on allocation.  The
++       * scan probe confirmed it: bootanimation (no scissor, full copy) read
++       * back real pixels, the desktop client target read back all zeroes with
++       * garbage only in the bottom band.  Correctness first; a proper damage
++       * union can come back once the clip tracking is fixed.
++       */
++      etna_copy_resource(pctx, &rsc->base, &render->base, 0,
++                         rsc->base.last_level);
++      ctx->hws_damage_target = &rsc->base;
++      ctx->hws_damage_valid = false;
++      ctx->hws_damage_full = false;
++      rsc->seqno = render->seqno;
++      done++;
++      hws_resolves++;
++      hws_rbytes += rsc->levels[0].size;
++      hws_rw = rsc->base.width0;
++      hws_rh = rsc->base.height0;
++      hws_rstride = rsc->levels[0].stride;
++      hws_rfmt = rsc->base.format;
++      hws_rlay = (int)rsc->layout;
++      hws_slay = (int)render->layout;
++   }
++
++   ctx->resolving = false;
++   return done;
++}
++
+ static void
+ etna_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+            enum pipe_flush_flags flags)
+@@ -472,11 +647,34 @@ etna_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+ 
+    mtx_lock(&ctx->lock);
+ 
++   unsigned hws_resolved = etna_resolve_linear_targets(pctx);
++
++   hws_flushes++;
++
+    list_for_each_entry(struct etna_acc_query, aq, &ctx->active_acc_queries, node)
+       etna_acc_query_suspend(aq, ctx);
+ 
+-   etna_cmd_stream_flush(ctx->stream, ctx->in_fence_fd,
+-                          (flags & PIPE_FLUSH_FENCE_FD) ? &out_fence_fd : NULL);
++   etna_cmd_stream_flush_tagged(ctx->stream, ctx->in_fence_fd,
++                          (flags & PIPE_FLUSH_FENCE_FD) ? &out_fence_fd : NULL,
++                          hws_resolved ? ETNA_SUBMIT_HWS_RESOLVE : 0);
++
++   /*
++    * hws10101u A2: the kernel takes its own reference on the in-fence
++    * (sync_file_get_fence), so userspace must close its fd right after the
++    * submit instead of parking it in ctx->in_fence_fd until the next
++    * server_sync.  A long-lived fd is a stale-close hazard: if that number
++    * gets closed/reused elsewhere, the next sync_accumulate() close lands
++    * on a foreign fd and fdsan aborts the caller.  That is exactly how
++    * surfaceflinger died during boot: eglWaitSyncKHR ->
++    * etna_fence_server_sync -> close(69) while fd 69 was owned by a
++    * base::unique_fd.
++    */
++   if (ctx->in_fence_fd != -1) {
++      close(ctx->in_fence_fd);
++      ctx->in_fence_fd = -1;
++   }
++
++   hws_ctx_stats(ctx);
+ 
+    list_for_each_entry(struct etna_acc_query, aq, &ctx->active_acc_queries, node)
+       etna_acc_query_resume(aq, ctx);
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_context.h b/src/gallium/drivers/etnaviv/etnaviv_context.h
+index dd6af3d..35c0b6b 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_context.h
++++ b/src/gallium/drivers/etnaviv/etnaviv_context.h
+@@ -106,6 +106,8 @@ struct etna_shader_uniform_info {
+    uint32_t imm_count;
+ };
+ 
++void etna_hws_damage(struct etna_context *ctx, int x0, int y0, int x1, int y1);
++
+ struct etna_context {
+    struct pipe_context base;
+ 
+@@ -119,6 +121,15 @@ struct etna_context {
+    struct etna_screen *screen;
+    struct etna_cmd_stream *stream;
+ 
++   /* hws10101u: re-entrancy guard for the linear render-target resolve in
++    * etna_flush() (the RS blitter may force a flush internally). */
++   bool resolving;
++   /* hws10101u: resolve with R/B swapped.  The panel/EDC scans B,G,R order
++    * while Android buffers are R,G,B, so the resolve (which already copies
++    * the hidden tiled surface back into the linear dma-buf) does the swap in
++    * hardware instead of gralloc's per-pixel CPU loop. */
++   bool hws_swap_rb;
++
+    /* which state objects need to be re-emit'd: */
+    enum {
+       ETNA_DIRTY_BLEND           = (1 << 0),
+@@ -182,6 +193,18 @@ struct etna_context {
+    struct pipe_viewport_state viewport_s;
+    struct pipe_scissor_state scissor;
+ 
++   /*
++    * hws10101u: dirty rectangle of the linear render target since the last
++    * resolve.  SurfaceFlinger usually redraws a small part of the screen, but
++    * the resolve used to copy the whole 1920x1200 buffer through the slow RS
++    * engine (~85 ms).  Only the region that was actually drawn or cleared
++    * needs to reach the linear buffer.
++    */
++   bool hws_damage_valid;
++   bool hws_damage_full;
++   int hws_damage_minx, hws_damage_miny, hws_damage_maxx, hws_damage_maxy;
++   struct pipe_resource *hws_damage_target;
++
+    /* stats/counters */
+    struct {
+       uint64_t prims_generated;
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_fence.c b/src/gallium/drivers/etnaviv/etnaviv_fence.c
+index c0f451f..d2674e9 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_fence.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_fence.c
+@@ -26,6 +26,12 @@
+  */
+ 
+ #include <libsync.h>
++#include <inttypes.h>
++
++#if defined(__ANDROID__)
++#include <android/fdsan.h>
++#include <android/log.h>
++#endif
+ 
+ #include "etnaviv_fence.h"
+ #include "etnaviv_context.h"
+@@ -42,10 +48,45 @@ struct pipe_fence_handle {
+    uint32_t timestamp;
+ };
+ 
++/*
++ * hws10101u A2: surfaceflinger died in boot in
++ *   eglWaitSyncKHR -> etna_fence_server_sync -> close(fd)
++ * with "fdsan: attempted to close fd 69, expected to be unowned, actually
++ * owned by unique_fd".  Every fd this driver owns comes from dup()/
++ * sync_merge()/the kernel and is untagged, so a non-zero fdsan tag means the
++ * number was closed behind our back and reused by another owner.  Refuse to
++ * close it: leak one fd and log the tag instead of aborting the caller.
++ */
++#if defined(__ANDROID__)
++static bool
++hws_fd_is_foreign(int fd)
++{
++   uint64_t tag;
++
++   if (fd < 0)
++      return false;
++
++   tag = android_fdsan_get_owner_tag(fd);
++   if (tag == 0)
++      return false;
++
++   __android_log_print(ANDROID_LOG_ERROR, "etnaviv",
++                       "A2: fd %d has foreign fdsan tag %#" PRIx64 ", not closing",
++                       fd, tag);
++   return true;
++}
++#else
++static bool
++hws_fd_is_foreign(int fd)
++{
++   return false;
++}
++#endif
++
+ static void
+ etna_fence_destroy(struct pipe_fence_handle *fence)
+ {
+-   if (fence->fence_fd != -1)
++   if (fence->fence_fd != -1 && !hws_fd_is_foreign(fence->fence_fd))
+       close(fence->fence_fd);
+    FREE(fence);
+ }
+@@ -89,14 +130,29 @@ etna_fence_server_sync(struct pipe_context *pctx,
+ {
+    struct etna_context *ctx = etna_context(pctx);
+ 
+-   if (pfence->fence_fd != -1)
+-      sync_accumulate("etnaviv", &ctx->in_fence_fd, pfence->fence_fd);
++   if (pfence->fence_fd == -1)
++      return;
++
++   /*
++    * hws10101u A2: sync_accumulate() closes the old ctx->in_fence_fd itself,
++    * so vet it here first.  A foreign tag means the number was recycled by
++    * another owner (surfaceflinger's base::unique_fd in the boot crash).
++    */
++   if (hws_fd_is_foreign(ctx->in_fence_fd))
++      ctx->in_fence_fd = -1;
++   if (hws_fd_is_foreign(pfence->fence_fd))
++      return;
++
++   sync_accumulate("etnaviv", &ctx->in_fence_fd, pfence->fence_fd);
+ }
+ 
+ static int
+ etna_screen_fence_get_fd(struct pipe_screen *pscreen,
+                          struct pipe_fence_handle *pfence)
+ {
++   if (hws_fd_is_foreign(pfence->fence_fd))
++      return -1;
++
+    return os_dupfd_cloexec(pfence->fence_fd);
+ }
+ 
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_internal.h b/src/gallium/drivers/etnaviv/etnaviv_internal.h
+index 36ddb3b..a8dbb14 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_internal.h
++++ b/src/gallium/drivers/etnaviv/etnaviv_internal.h
+@@ -81,6 +81,8 @@ struct etna_specs {
+    unsigned v4_compression : 1;
+    /* supports single-buffer rendering with multiple pixel pipes */
+    unsigned single_buffer : 1;
++   /* hws10101u: PE can render into linear surfaces (minor_features2.LINEAR_PE) */
++   unsigned can_render_linear : 1;
+    /* has unified uniforms memory */
+    unsigned has_unified_uniforms : 1;
+    /* can load shader instructions from memory */
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_resource.c b/src/gallium/drivers/etnaviv/etnaviv_resource.c
+index ae4f24b..356d676 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_resource.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_resource.c
+@@ -512,8 +512,9 @@ etna_resource_from_handle(struct pipe_screen *pscreen,
+    prsc->screen = pscreen;
+ 
+    rsc->bo = etna_screen_bo_from_handle(pscreen, handle);
+-   if (!rsc->bo)
++   if (!rsc->bo) {
+       goto fail;
++   }
+ 
+    rsc->seqno = 1;
+    rsc->layout = modifier_to_layout(handle->modifier);
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_rs.c b/src/gallium/drivers/etnaviv/etnaviv_rs.c
+index 85387d5..b4da286 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_rs.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_rs.c
+@@ -774,7 +774,10 @@ etna_try_rs_blit(struct pipe_context *pctx,
+       .dest_padded_height = dst_lev->padded_height,
+       .downsample_x = msaa_xscale > 1,
+       .downsample_y = msaa_yscale > 1,
+-      .swap_rb = translate_rb_src_dst_swap(src->base.format, dst->base.format),
++      /* hws10101u: SWAP_RB asks the RS engine to emit B,G,R order, which
++       * is what the panel scans. */
++      .swap_rb = translate_rb_src_dst_swap(src->base.format, dst->base.format) |
++                 ctx->hws_swap_rb,
+       .dither = {0xffffffff, 0xffffffff}, // XXX dither when going from 24 to 16 bit?
+       .clear_mode = VIVS_RS_CLEAR_CONTROL_MODE_DISABLED,
+       .width = width,
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_screen.c b/src/gallium/drivers/etnaviv/etnaviv_screen.c
+index 7b4a23d..f228295 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_screen.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_screen.c
+@@ -27,6 +27,10 @@
+ 
+ #include "etnaviv_screen.h"
+ 
++#include <fcntl.h>
++#include <stdio.h>
++#include <unistd.h>
++
+ #include "hw/common.xml.h"
+ 
+ #include "etnaviv_compiler.h"
+@@ -691,6 +695,28 @@ etna_get_specs(struct etna_screen *screen)
+    }
+    screen->specs.pixel_pipes = val;
+ 
++   /*
++    * hws10101u v249: GC4000 advertises minor_features2.LINEAR_PE, i.e. the PE
++    * can target a linear surface.  Until now every linear render target was
++    * redirected to a hidden tiled resource and resolved back with a full-frame
++    * tiled->linear copy, measured at ~61 ms per 1920x1200 frame on this board
++    * (~94% of the compositor's GPU time).  The hardware always runs all of
++    * its pixel pipes, so a linear target keeps the usual split: each pipe
++    * gets its own base address, pipe 1 pointing at the second half of the
++    * image (see etna_create_surface).
++    */
++   /*
++    * hws10101u v262: linear render targets are DISABLED again.
++    *
++    * Rendering straight into linear buffers made every frame roughly six
++    * times slower and, worse, produced screen corruption: with two pixel
++    * pipes the linear target was split at half height, which does not match
++    * how the hardware walks a linear surface.  The tiled target plus the
++    * RS resolve is slower per frame but structurally correct, so keep it
++    * until the pipe split is understood.
++    */
++   screen->specs.can_render_linear = 0;
++
+    if (etna_gpu_get_param(screen->gpu, ETNA_GPU_NUM_CONSTANTS, &val)) {
+       DBG("could not get %s", "ETNA_GPU_NUM_CONSTANTS");
+       goto fail;
+@@ -993,6 +1019,43 @@ etna_screen_create(struct etna_device *dev, struct etna_gpu *gpu,
+    if (!etna_get_specs(screen))
+       goto fail;
+ 
++   /*
++    * hws10101u v247: the feature words and the derived specs, once per
++    * context.  features[2] bit 4 is LINEAR_PE; specs.use_blt tells whether
++    * the resolve goes through BLT or the RS engine.
++    */
++   {
++      static int hws_dumped;
++      int fd;
++
++      if (!hws_dumped) {
++         hws_dumped = 1;
++         fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++         if (fd >= 0) {
++            char line[256];
++            int n = snprintf(line, sizeof(line),
++                             "HWSGPU model=%#x rev=%#x feat=%#x %#x %#x %#x "
++                             "%#x %#x %#x %#x pipes=%u use_blt=%u supertile=%u "
++                             "halti=%d linear_pe=%u singlebuf=%u "
++                             "linear_render=%u\n",
++                             screen->model, screen->revision,
++                             screen->features[0], screen->features[1],
++                             screen->features[2], screen->features[3],
++                             screen->features[4], screen->features[5],
++                             screen->features[6], screen->features[7],
++                             screen->specs.pixel_pipes, screen->specs.use_blt,
++                             screen->specs.can_supertile, screen->specs.halti,
++                             !!(screen->features[viv_chipMinorFeatures2] &
++                                chipMinorFeatures2_LINEAR_PE),
++                             screen->specs.single_buffer,
++                             screen->specs.can_render_linear);
++            if (n > 0)
++               (void)!write(fd, line, n);
++            close(fd);
++         }
++      }
++   }
++
+    if (screen->specs.halti >= 5 && !etnaviv_device_softpin_capable(dev)) {
+       DBG("halti5 requires softpin");
+       goto fail;
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_state.c b/src/gallium/drivers/etnaviv/etnaviv_state.c
+index 1b4a704..398518f 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_state.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_state.c
+@@ -147,7 +147,9 @@ etna_set_framebuffer_state(struct pipe_context *pctx,
+       bool color_supertiled = (res->layout & ETNA_LAYOUT_BIT_SUPER) != 0;
+       uint32_t fmt = translate_pe_format(cbuf->base.format);
+ 
+-      assert(res->layout & ETNA_LAYOUT_BIT_TILE); /* Cannot render to linear surfaces */
++      /* hws10101u: linear targets are allowed when LINEAR_PE is present. */
++      assert((res->layout & ETNA_LAYOUT_BIT_TILE) ||
++             screen->specs.can_render_linear);
+       etna_update_render_resource(pctx, etna_resource(cbuf->prsc));
+ 
+       if (fmt >= PE_FORMAT_R16F)
+@@ -180,8 +182,13 @@ etna_set_framebuffer_state(struct pipe_context *pctx,
+          cs->PE_COLOR_ADDR = cbuf->reloc[0];
+          cs->PE_COLOR_ADDR.flags = ETNA_RELOC_READ | ETNA_RELOC_WRITE;
+       } else {
+-         /* Rendered textures must always be multi-tiled, or single-buffer mode must be supported */
+-         assert((res->layout & ETNA_LAYOUT_BIT_MULTI) || screen->specs.single_buffer);
++         /* Rendered textures must always be multi-tiled, or single-buffer mode
++          * must be supported; hws10101u: a linear target is split through the
++          * per-pipe base addresses instead. */
++         assert((res->layout & ETNA_LAYOUT_BIT_MULTI) ||
++                screen->specs.single_buffer ||
++                (screen->specs.can_render_linear &&
++                 res->layout == ETNA_LAYOUT_LINEAR));
+          for (int i = 0; i < screen->specs.pixel_pipes; i++) {
+             cs->PE_PIPE_COLOR_ADDR[i] = cbuf->reloc[i];
+             cs->PE_PIPE_COLOR_ADDR[i].flags = ETNA_RELOC_READ | ETNA_RELOC_WRITE;
+diff --git a/src/gallium/drivers/etnaviv/etnaviv_surface.c b/src/gallium/drivers/etnaviv/etnaviv_surface.c
+index c78973b..9e088e1 100644
+--- a/src/gallium/drivers/etnaviv/etnaviv_surface.c
++++ b/src/gallium/drivers/etnaviv/etnaviv_surface.c
+@@ -46,7 +46,20 @@ etna_render_handle_incompatible(struct pipe_context *pctx, struct pipe_resource
+    struct etna_screen *screen = ctx->screen;
+    struct etna_resource *res = etna_resource(prsc);
+    bool need_multitiled = screen->specs.pixel_pipes > 1 && !screen->specs.single_buffer;
+-   bool want_supertiled = screen->specs.can_supertile;
++   /*
++    * hws10101u v248: never ask for a supertiled render target.
++    *
++    * The tiled->linear resolve copy runs through the RS engine, whose source
++    * warns that a supertiled source goes wrong - and measured on this board the
++    * copy costs ~61 ms per 1920x1200 frame while a full-screen PE draw costs
++    * ~3 ms.  MULTI_TILED is the combination the RS engine handles natively.
++    */
++   bool want_supertiled = false;
++
++   /* hws10101u v249: with LINEAR_PE the PE renders into the linear surface
++    * directly, so no hidden tiled buffer and no resolve copy are needed. */
++   if (screen->specs.can_render_linear && res->layout == ETNA_LAYOUT_LINEAR)
++      return res;
+ 
+    /* Resource is compatible if it is tiled and has multi tiling when required
+     * TODO: LINEAR_PE feature means render to linear is possible ?
+@@ -108,6 +121,8 @@ etna_create_surface(struct pipe_context *pctx, struct pipe_resource *prsc,
+        /* needs to be RS/BLT compatible for transfer_map/unmap */
+        (rsc->levels[level].padded_width & ETNA_RS_WIDTH_MASK) == 0 &&
+        (rsc->levels[level].padded_height & ETNA_RS_HEIGHT_MASK) == 0 &&
++       /* hws10101u: tile status has no meaning on a linear surface */
++       rsc->layout != ETNA_LAYOUT_LINEAR &&
+        etna_resource_hw_tileable(screen->specs.use_blt, prsc)) {
+       etna_screen_resource_alloc_ts(pctx->screen, rsc);
+    }
+@@ -141,7 +156,12 @@ etna_create_surface(struct pipe_context *pctx, struct pipe_resource *prsc,
+     * for multi-tiled surfaces on the other hand the second pipe is expected to
+     * point halfway the image vertically.
+     */
+-   if (rsc->layout & ETNA_LAYOUT_BIT_MULTI)
++   if ((rsc->layout & ETNA_LAYOUT_BIT_MULTI) ||
++       /* hws10101u v250: a linear target is split between the pixel pipes
++        * the same way, each pipe starting at its half of the image. */
++       (screen->specs.can_render_linear &&
++        rsc->layout == ETNA_LAYOUT_LINEAR &&
++        screen->specs.pixel_pipes > 1 && !screen->specs.single_buffer))
+       surf->reloc[1].offset = surf->surf.offset + lev->stride * lev->padded_height / 2;
+ 
+    if (surf->surf.ts_size) {

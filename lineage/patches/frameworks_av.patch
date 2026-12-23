@@ -1,0 +1,80 @@
+diff --git a/media/libaudiohal/DevicesFactoryHalInterface.cpp b/media/libaudiohal/DevicesFactoryHalInterface.cpp
+index 325a547..da99a5a 100644
+--- a/media/libaudiohal/DevicesFactoryHalInterface.cpp
++++ b/media/libaudiohal/DevicesFactoryHalInterface.cpp
+@@ -17,12 +17,57 @@
+ #include <media/audiohal/DevicesFactoryHalInterface.h>
+ #include <media/audiohal/FactoryHalHidl.h>
+ 
++#include <utils/Log.h>
++
+ namespace android {
+ 
++namespace {
++
++/*
++ * hws10101u 2026-12-02: fallback when no audio HAL can be reached.
++ *
++ * AudioFlinger's constructor does
++ *     mDevicesFactoryHal = DevicesFactoryHalInterface::create();
++ *     mDevicesFactoryHal->getHalPids(&halPids);      // AudioFlinger.cpp:214
++ * so a null factory is an immediate SIGSEGV.  On this board the HIDL lookup
++ * comes back empty for every version (getTransport() == EMPTY), audioserver
++ * crash-loops, and the tombstone storm starves system_server's main thread
++ * until the watchdog kills it - the boot never completes.
++ *
++ * Returning a silent stub instead lets AudioFlinger finish constructing and
++ * AudioService start, so the system boots; openDevice() then fails cleanly for
++ * anything that wants to play audio.  Remove this once the HAL is reachable.
++ */
++class NullDevicesFactoryHal : public DevicesFactoryHalInterface {
++  public:
++    status_t openDevice(const char* name, sp<DeviceHalInterface>* device) override {
++        ALOGE("hws10101u: no audio HAL, refusing to open device %s", name);
++        if (device != nullptr) *device = nullptr;
++        return NO_INIT;
++    }
++
++    status_t getHalPids(std::vector<pid_t>* pids) override {
++        if (pids != nullptr) pids->clear();
++        return OK;
++    }
++
++    status_t setCallbackOnce(sp<DevicesFactoryHalCallback> callback) override {
++        (void)callback;
++        return OK;
++    }
++};
++
++}  // namespace
++
+ // static
+ sp<DevicesFactoryHalInterface> DevicesFactoryHalInterface::create() {
+-    return createPreferredImpl<DevicesFactoryHalInterface>(
++    sp<DevicesFactoryHalInterface> factory = createPreferredImpl<DevicesFactoryHalInterface>(
+             "android.hardware.audio", "IDevicesFactory");
++    if (factory == nullptr) {
++        ALOGE("hws10101u: no audio HAL reachable, using the silent stub");
++        factory = new NullDevicesFactoryHal();
++    }
++    return factory;
+ }
+ 
+ } // namespace android
+diff --git a/media/libaudiohal/FactoryHalHidl.cpp b/media/libaudiohal/FactoryHalHidl.cpp
+index 5985ef0..635fed3 100644
+--- a/media/libaudiohal/FactoryHalHidl.cpp
++++ b/media/libaudiohal/FactoryHalHidl.cpp
+@@ -94,7 +94,11 @@ bool hasHalService(const std::string& package, const std::string& version,
+ }  // namespace
+ 
+ void* createPreferredImpl(const std::string& package, const std::string& interface) {
+-    for (auto version = detail::sAudioHALVersions; version != nullptr; ++version) {
++    // hws10101u: sAudioHALVersions is a null-*element*-terminated array; the
++    // original condition compared the iterator itself and never fired, so once
++    // all listed versions were probed the next std::string(nullptr) call
++    // crashed with strlen(NULL). Compare the element instead.
++    for (auto version = detail::sAudioHALVersions; *version != nullptr; ++version) {
+         void* rawInterface = nullptr;
+         if (hasHalService(package, *version, interface)
+                 && createHalService(*version, interface, &rawInterface)) {

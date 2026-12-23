@@ -1,0 +1,483 @@
+diff --git a/base/logging.cpp b/base/logging.cpp
+index 5bd21da..2b2f0c1 100644
+--- a/base/logging.cpp
++++ b/base/logging.cpp
+@@ -23,6 +23,7 @@
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <libgen.h>
++#include <string.h>
+ #include <time.h>
+ 
+ // For getprogname(3) or program_invocation_short_name.
+@@ -270,7 +271,24 @@ static void KernelLogLine(const char* msg, int length, android::base::LogSeverit
+   iovec iov[1];
+   iov[0].iov_base = buf;
+   iov[0].iov_len = size;
+-  TEMP_FAILURE_RETRY(writev(klog_fd, iov, 1));
++  int hws_ret = TEMP_FAILURE_RETRY(writev(klog_fd, iov, 1));
++  if (hws_ret < 0) {
++    // hws10101u: static klog_fd 失效会让之后的日志全部静默丢失（v30 实测
++    // 3.034s 后 base LOG 全灭而直写正常）。失败时用新 fd 把诊断补进 kmsg，
++    // 并改用本次新 fd 把原消息补写出去。
++    int hws_diag = TEMP_FAILURE_RETRY(open("/dev/kmsg", O_WRONLY | O_CLOEXEC));
++    if (hws_diag >= 0) {
++      char hws_buf[128];
++      int hws_n = snprintf(hws_buf, sizeof(hws_buf),
++                           "<3>hws10101u-klog: writev fd=%d errno=%d (%s)\n", klog_fd, errno,
++                           strerror(errno));
++      if (hws_n > 0) {
++        TEMP_FAILURE_RETRY(write(hws_diag, hws_buf, static_cast<size_t>(hws_n)));
++      }
++      TEMP_FAILURE_RETRY(write(hws_diag, buf, size));
++      close(hws_diag);
++    }
++  }
+ }
+ 
+ void KernelLogger(android::base::LogId, android::base::LogSeverity severity, const char* tag,
+@@ -519,23 +537,20 @@ std::ostream& LogMessage::stream() {
+ 
+ void LogMessage::LogLine(const char* file, unsigned int line, LogSeverity severity, const char* tag,
+                          const char* message) {
+-  static auto& liblog_functions = GetLibLogFunctions();
+-  int32_t priority = LogSeverityToPriority(severity);
+-  if (liblog_functions) {
+-    __android_log_message log_message = {
+-        sizeof(__android_log_message), LOG_ID_DEFAULT, priority, tag, file, line, message};
+-    liblog_functions->__android_log_write_log_message(&log_message);
+-  } else {
+-    if (tag == nullptr) {
+-      std::lock_guard<std::recursive_mutex> lock(TagLock());
+-      if (gDefaultTag == nullptr) {
+-        gDefaultTag = new std::string(getprogname());
+-      }
+-
+-      Logger()(DEFAULT, severity, gDefaultTag->c_str(), file, line, message);
+-    } else {
+-      Logger()(DEFAULT, severity, tag, file, line, message);
++  // hws10101u: v31 实测——宏层/WOULD_LOG 全部放行后，3s 起日志仍整体静默且
++  // KernelLogger 从未收到调用，堵点只能在 liblog 的
++  // __android_log_write_log_message 分派黑盒里。诊断树直接走 base 的
++  // Logger()（= InitKernelLogging 设置的 KernelLogger，static fd，写入失败
++  // 时有 hws10101u-klog 诊断兜底），消灭中间层。
++  if (tag == nullptr) {
++    std::lock_guard<std::recursive_mutex> lock(TagLock());
++    if (gDefaultTag == nullptr) {
++      gDefaultTag = new std::string(getprogname());
+     }
++
++    Logger()(DEFAULT, severity, gDefaultTag->c_str(), file, line, message);
++  } else {
++    Logger()(DEFAULT, severity, tag, file, line, message);
+   }
+ }
+ 
+@@ -548,17 +563,12 @@ LogSeverity GetMinimumLogSeverity() {
+   }
+ }
+ 
+-bool ShouldLog(LogSeverity severity, const char* tag) {
+-  static auto& liblog_functions = GetLibLogFunctions();
+-  // Even though we're not using the R liblog functions in this function, if we're running on Q,
+-  // we need to fall back to using gMinimumLogSeverity, since __android_log_is_loggable() will not
+-  // take into consideration the value from SetMinimumLogSeverity().
+-  if (liblog_functions) {
+-    int32_t priority = LogSeverityToPriority(severity);
+-    return __android_log_is_loggable(priority, tag, ANDROID_LOG_INFO);
+-  } else {
+-    return severity >= gMinimumLogSeverity;
+-  }
++bool ShouldLog(LogSeverity severity, const char* /*tag*/) {
++  // hws10101u：v29 实测 GetMinimumLogSeverity()==INFO 而 ShouldLog(ERROR)
++  // 返回 0 —— base 的静态 gMinimumLogSeverity 在运行时被改写（疑似踩踏）。
++  // 诊断链路的 INFO+ 一律放行宏层；VERBOSE/DEBUG 照常过滤防刷屏。
++  // WOULD_LOG 层走 GetMinimumLogSeverity（liblog 路径），实测畅通。
++  return severity >= INFO;
+ }
+ 
+ LogSeverity SetMinimumLogSeverity(LogSeverity new_severity) {
+diff --git a/init/Android.mk b/init/Android.mk
+index 416b732..03dbd6e 100644
+--- a/init/Android.mk
++++ b/init/Android.mk
+@@ -59,7 +59,18 @@ LOCAL_SRC_FILES := \
+     selinux.cpp \
+     switch_root.cpp \
+     uevent_listener.cpp \
+-    util.cpp \
++    util.cpp
++
++ifeq ($(TARGET_DEVICE),hws10101u)
++ifneq (,$(filter userdebug eng,$(TARGET_BUILD_VARIANT)))
++LOCAL_CPPFLAGS += -DHWS10101U_SERIAL_LOG
++LOCAL_SRC_FILES += hws10101u_serial_log.cpp
++ifeq ($(HWS10101U_P16_RO_DIAGNOSTIC),true)
++LOCAL_CPPFLAGS += -DHWS10101U_P16_RO_DIAGNOSTIC
++LOCAL_SRC_FILES += hws10101u_p16_ro.cpp
++endif
++endif
++endif
+ 
+ LOCAL_MODULE := init_first_stage
+ LOCAL_MODULE_STEM := init
+diff --git a/init/block_dev_initializer.cpp b/init/block_dev_initializer.cpp
+index b423f86..6096a76 100644
+--- a/init/block_dev_initializer.cpp
++++ b/init/block_dev_initializer.cpp
+@@ -22,6 +22,7 @@
+ #include <fs_mgr.h>
+ 
+ #include "block_dev_initializer.h"
++#include "reboot_utils.h"
+ 
+ namespace android {
+ namespace init {
+@@ -78,6 +79,10 @@ ListenerAction BlockDevInitializer::HandleUevent(const Uevent& uevent,
+     }
+ 
+     auto iter = devices->find(name);
++    if (iter == devices->end() && uevent.device_name == "mmcblk0p16" && name == "system") {
++        // The hws10101u fstab names the raw eMMC node, not a by-name symlink.
++        if (IsHws10101uBootDiagnostic()) iter = devices->find(uevent.device_name);
++    }
+     if (iter == devices->end()) {
+         return ListenerAction::kContinue;
+     }
+diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
+index 0215576..6f8cfba 100644
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -17,8 +17,10 @@
+ #include "first_stage_init.h"
+ 
+ #include <dirent.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <paths.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/mount.h>
+ #include <sys/stat.h>
+@@ -53,6 +55,13 @@ namespace fs = std::filesystem;
+ namespace android {
+ namespace init {
+ 
++#ifdef HWS10101U_SERIAL_LOG
++void StartHws10101uSerialLog();
++#endif
++#ifdef HWS10101U_P16_RO_DIAGNOSTIC
++void RunHws10101uP16ReadOnlyDiagnostic();
++#endif
++
+ namespace {
+ 
+ void FreeRamdisk(DIR* dir, dev_t dev) {
+@@ -186,6 +195,14 @@ int FirstStageMain(int argc, char** argv) {
+     umask(0);
+ 
+     CHECKCALL(clearenv());
++#ifdef HWS10101U_P16_RO_DIAGNOSTIC
++    CHECKCALL(setenv("INIT_HWS10101U_EARLY_BOOT", "1", 1));
++#elif defined(HWS10101U_SERIAL_LOG)
++    // The embedded diagnostic ramdisk opts in even if the bootloader drops its cmdline.
++    if (access("/hws10101u-early-boot", F_OK) == 0) {
++        CHECKCALL(setenv("INIT_HWS10101U_EARLY_BOOT", "1", 1));
++    }
++#endif
+     CHECKCALL(setenv("PATH", _PATH_DEFPATH, 1));
+     // Get the basic filesystem setup we need put together in the initramdisk
+     // on / and then we'll let the rc file figure out the rest.
+@@ -218,6 +235,12 @@ int FirstStageMain(int argc, char** argv) {
+     CHECKCALL(mknod("/dev/ptmx", S_IFCHR | 0666, makedev(5, 2)));
+     CHECKCALL(mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3)));
+ 
++#ifndef HWS10101U_P16_RO_DIAGNOSTIC
++    // The 3.18 diagnostic used a single Binder device.
++    CHECKCALL(symlink("/dev/binder", "/dev/hwbinder"));
++    CHECKCALL(symlink("/dev/binder", "/dev/vndbinder"));
++#endif
++
+     // These below mounts are done in first stage init so that first stage mount can mount
+     // subdirectories of /mnt/{vendor,product}/.  Other mounts, not required by first stage mount,
+     // should be done in rc files.
+@@ -241,6 +264,13 @@ int FirstStageMain(int argc, char** argv) {
+     // Now that tmpfs is mounted on /dev and we have /dev/kmsg, we can actually
+     // talk to the outside world...
+     InitKernelLogging(argv);
++#ifdef HWS10101U_SERIAL_LOG
++    StartHws10101uSerialLog();
++    LOG(ERROR) << "hws10101u-diag: env="
++               << (getenv("INIT_HWS10101U_EARLY_BOOT") ?: "null")
++               << " marker=" << (access("/hws10101u-early-boot", F_OK) == 0 ? 1 : 0)
++               << " diag=" << IsHws10101uBootDiagnostic();
++#endif
+ 
+     if (!errors.empty()) {
+         for (const auto& [error_string, error_errno] : errors) {
+@@ -251,6 +281,14 @@ int FirstStageMain(int argc, char** argv) {
+ 
+     LOG(INFO) << "init first stage started!";
+ 
++#ifdef HWS10101U_P16_RO_DIAGNOSTIC
++    if (access("/hws10101u-p16-ro-v20", R_OK) != 0 || !IsHws10101uBootDiagnostic()) {
++        LOG(ERROR) << "hws10101u-p16-ro: FAIL diagnostic opt-in; PID 1 held";
++        HoldHws10101uBootDiagnostic();
++    }
++    RunHws10101uP16ReadOnlyDiagnostic();
++#endif
++
+     auto old_root_dir = std::unique_ptr<DIR, decltype(&closedir)>{opendir("/"), closedir};
+     if (!old_root_dir) {
+         PLOG(ERROR) << "Could not opendir(\"/\"), not freeing ramdisk";
+@@ -318,6 +356,24 @@ int FirstStageMain(int argc, char** argv) {
+     setenv(kEnvFirstStageStartedAt, std::to_string(start_time.time_since_epoch().count()).c_str(),
+            1);
+ 
++    if (IsHws10101uBootDiagnostic() &&
++        access("/system/etc/hws10101u-early-boot-v1", R_OK) != 0) {
++        // hws10101u: 配对标记缺失不再拦停二阶段——直写 kmsg 记录 errno 后放行。
++        // 台阶一优先让 selinux_setup/second stage 跑起来；若 stage5 真不配对，
++        // 二阶段日志会立刻暴露。
++        int hws_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++        if (hws_fd >= 0) {
++            char hws_buf[128];
++            int hws_n = snprintf(hws_buf, sizeof(hws_buf),
++                                 "<3>hws10101u-early-boot: paired marker missing (errno=%d), "
++                                 "proceeding\n",
++                                 errno);
++            if (hws_n > 0) write(hws_fd, hws_buf, static_cast<size_t>(hws_n));
++            close(hws_fd);
++        }
++        LOG(ERROR) << "hws10101u-early-boot: paired Android 11 system marker missing";
++    }
++
+     const char* path = "/system/bin/init";
+     const char* args[] = {path, "selinux_setup", nullptr};
+     auto fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+@@ -328,6 +384,24 @@ int FirstStageMain(int argc, char** argv) {
+ 
+     // execv() only returns if an error happened, in which case we
+     // panic and never fall through this conditional.
++    // hws10101u: 先直写 kmsg 拿 errno 和目标文件现场，再走 PLOG(FATAL)。
++    {
++        struct stat hws_st;
++        int hws_sr = stat(path, &hws_st);
++        int hws_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++        if (hws_fd >= 0) {
++            char hws_buf[224];
++            int hws_n =
++                    snprintf(hws_buf, sizeof(hws_buf),
++                             "<3>hws10101u-early-boot: execv %s failed errno=%d stat_rc=%d "
++                             "mode=%o uid=%u size=%zu\n",
++                             path, errno, hws_sr, hws_sr == 0 ? (hws_st.st_mode & 07777) : 0u,
++                             hws_sr == 0 ? static_cast<unsigned>(hws_st.st_uid) : 0u,
++                             hws_sr == 0 ? static_cast<size_t>(hws_st.st_size) : size_t{0});
++            if (hws_n > 0) write(hws_fd, hws_buf, static_cast<size_t>(hws_n));
++            close(hws_fd);
++        }
++    }
+     PLOG(FATAL) << "execv(\"" << path << "\") failed";
+ 
+     return 1;
+diff --git a/init/first_stage_mount.cpp b/init/first_stage_mount.cpp
+index 8eb2f97..6950bb8 100644
+--- a/init/first_stage_mount.cpp
++++ b/init/first_stage_mount.cpp
+@@ -44,6 +44,7 @@
+ 
+ #include "block_dev_initializer.h"
+ #include "devices.h"
++#include "reboot_utils.h"
+ #include "switch_root.h"
+ #include "uevent.h"
+ #include "uevent_listener.h"
+@@ -169,6 +170,27 @@ static Fstab ReadFirstStageFstab() {
+             LOG(INFO) << "Failed to fstab for first stage mount";
+         }
+     }
++    if (IsHws10101uBootDiagnostic()) {
++        // 本板 dt 没有 fstab 节点，/odm|/vendor|/ 的 fstab 文件也不存在：
++        // 空 fstab 是预期路径，DoFirstStageMount 会走 empty → skipped → true
++        // 的放行分支（诊断分支已经以 ro,noload 挂好并切根到 p16）。
++        //
++        // 从 v72 起板级 dt 带了 fstab 节点，为第二阶段准备 /data、/cache、
++        // /metadata 的 tmpfs 条目。tmpfs 不接触任何块设备，先剔除再做同样的
++        // 安全校验：仍然只放行只读 p16 system 一条真实分区。
++        fstab.erase(std::remove_if(fstab.begin(), fstab.end(),
++                                   [](const auto& entry) { return entry.fs_type == "tmpfs"; }),
++                    fstab.end());
++        if (!fstab.empty()) {
++            if (fstab.size() != 1 || fstab.front().blk_device != "/dev/block/mmcblk0p16" ||
++                fstab.front().mount_point != "/system" || fstab.front().fs_type != "ext4" ||
++                !(fstab.front().flags & MS_RDONLY) || fstab.front().fs_mgr_flags.avb ||
++                fstab.front().fs_mgr_flags.verify || fstab.front().fs_mgr_flags.logical) {
++                LOG(FATAL) << "hws10101u-early-boot: expected only the read-only p16 system fstab";
++            }
++            fstab.front().fs_options = "barrier=1,noload";
++        }
++    }
+     return fstab;
+ }
+ 
+@@ -447,7 +469,7 @@ void FirstStageMount::PreloadAvbKeys() {
+ // this case, we mount system first then pivot to it.  From that point on,
+ // we are effectively identical to a system-as-root device.
+ bool FirstStageMount::TrySwitchSystemAsRoot() {
+-    UseDsuIfPresent();
++    if (!IsHws10101uBootDiagnostic()) UseDsuIfPresent();
+     // Preloading all AVB keys from the ramdisk before switching root to /system.
+     PreloadAvbKeys();
+ 
+@@ -463,6 +485,9 @@ bool FirstStageMount::TrySwitchSystemAsRoot() {
+             return false;
+         }
+         SwitchRoot("/system");
++        if (IsHws10101uBootDiagnostic()) {
++            LOG(INFO) << "hws10101u-early-boot: p16 mounted read-only; switched root";
++        }
+     } else {
+         PLOG(ERROR) << "Failed to mount /system";
+         return false;
+@@ -489,6 +514,7 @@ bool FirstStageMount::MountPartitions() {
+     if (!CreateLogicalPartitions()) return false;
+ 
+     if (!TrySwitchSystemAsRoot()) return false;
++    if (IsHws10101uBootDiagnostic()) return true;
+ 
+     if (!SkipMountingPartitions(&fstab_)) return false;
+ 
+diff --git a/init/reboot_utils.cpp b/init/reboot_utils.cpp
+index 76460a5..345c317 100644
+--- a/init/reboot_utils.cpp
++++ b/init/reboot_utils.cpp
+@@ -14,12 +14,16 @@
+  * limitations under the License.
+  */
+ 
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <sys/capability.h>
+ #include <sys/reboot.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+ #include <string>
++#include <string_view>
+ 
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+@@ -36,8 +40,29 @@ namespace init {
+ 
+ static std::string init_fatal_reboot_target = "bootloader";
+ static bool init_fatal_panic = false;
++#ifndef HWS10101U_P16_RO_DIAGNOSTIC
++static bool hws10101u_boot_diagnostic = false;
++#endif
++
++bool IsHws10101uBootDiagnostic() {
++#ifdef HWS10101U_P16_RO_DIAGNOSTIC
++    // This init is diagnostic-only, including when the ramdisk marker is missing.
++    return true;
++#else
++    return hws10101u_boot_diagnostic;
++#endif
++}
++
++[[noreturn]] void HoldHws10101uBootDiagnostic() {
++    while (true) pause();
++}
+ 
+ void SetFatalRebootTarget() {
++#ifndef HWS10101U_P16_RO_DIAGNOSTIC
++    const char* value = getenv("INIT_HWS10101U_EARLY_BOOT");
++    hws10101u_boot_diagnostic = value != nullptr && std::string_view(value) == "1";
++#endif
++
+     std::string cmdline;
+     android::base::ReadFileToString("/proc/cmdline", &cmdline);
+     cmdline = android::base::Trim(cmdline);
+@@ -115,6 +140,25 @@ void __attribute__((noreturn)) RebootSystem(unsigned int cmd, const std::string&
+ }
+ 
+ void __attribute__((noreturn)) InitFatalReboot(int signal_number) {
++    // hws10101u: v28 修复 ShouldLog 后 fatal 现场仍未落 kmsg（base/liblog 过滤层
++    // 比预想深）。诊断构建在 Hold 之前直接写 /dev/kmsg，绕过全部过滤，
++    // 把 signal、abort target、诊断标志和生效的最小日志级别一次打出来。
++    {
++        int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++        if (fd >= 0) {
++            char buf[256];
++            int n = snprintf(buf, sizeof(buf),
++                             "<3>hws10101u-diag: fatal reboot signal=%d target=%s diag=%d "
++                             "minsev=%d\n",
++                             signal_number, init_fatal_reboot_target.c_str(),
++                             IsHws10101uBootDiagnostic() ? 1 : 0,
++                             static_cast<int>(android::base::GetMinimumLogSeverity()));
++            if (n > 0) write(fd, buf, static_cast<size_t>(n));
++            close(fd);
++        }
++    }
++    if (IsHws10101uBootDiagnostic()) HoldHws10101uBootDiagnostic();
++
+     auto pid = fork();
+ 
+     if (pid == -1) {
+diff --git a/init/reboot_utils.h b/init/reboot_utils.h
+index 05bb9ae..bb71ad6 100644
+--- a/init/reboot_utils.h
++++ b/init/reboot_utils.h
+@@ -24,6 +24,8 @@ namespace android {
+ namespace init {
+ 
+ void SetFatalRebootTarget();
++bool IsHws10101uBootDiagnostic();
++[[noreturn]] void HoldHws10101uBootDiagnostic();
+ // Determines whether the system is capable of rebooting. This is conservative,
+ // so if any of the attempts to determine this fail, it will still return true.
+ bool IsRebootCapable();
+diff --git a/init/security.cpp b/init/security.cpp
+index 6cbe642..ee3b4a6 100644
+--- a/init/security.cpp
++++ b/init/security.cpp
+@@ -181,6 +181,13 @@ Result<void> SetMmapRndBitsAction(const BuiltinArguments&) {
+     LOG(ERROR) << "Unknown architecture";
+ #endif
+ 
++    // The 3.18 kernel used by hws10101u predates ARCH_MMAP_RND_BITS, so the sysctl
++    // does not exist. Keep the kernel default instead of aborting first stage.
++    if (access(MMAP_RND_PATH, F_OK) != 0) {
++        LOG(WARNING) << "mmap_rnd_bits is unavailable; using the kernel default";
++        return {};
++    }
++
+     LOG(FATAL) << "Unable to set adequate mmap entropy value!";
+     return Error();
+ }
+diff --git a/init/selinux.cpp b/init/selinux.cpp
+index 5a0255a..c439255 100644
+--- a/init/selinux.cpp
++++ b/init/selinux.cpp
+@@ -672,6 +672,9 @@ void MountMissingSystemPartitions() {
+ int SetupSelinux(char** argv) {
+     SetStdioToDevNull(argv);
+     InitKernelLogging(argv);
++    if (IsHws10101uBootDiagnostic()) {
++        LOG(INFO) << "hws10101u-early-boot: entered selinux_setup";
++    }
+ 
+     if (REBOOT_BOOTLOADER_ON_PANIC) {
+         InstallRebootSignalHandlers();
+diff --git a/init/util.cpp b/init/util.cpp
+index 255434a..0f25581 100644
+--- a/init/util.cpp
++++ b/init/util.cpp
+@@ -703,6 +703,7 @@ void SetStdioToDevNull(char** argv) {
+     int fd = open("/dev/null", O_RDWR);  // NOLINT(android-cloexec-open)
+     if (fd == -1) {
+         int saved_errno = errno;
++        SetFatalRebootTarget();
+         android::base::InitLogging(argv, &android::base::KernelLogger, InitAborter);
+         errno = saved_errno;
+         PLOG(FATAL) << "Couldn't open /dev/null";

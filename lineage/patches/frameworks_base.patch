@@ -1,0 +1,52 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/BatteryMeterView.java b/packages/SystemUI/src/com/android/systemui/BatteryMeterView.java
+index e5838f0c..06c5232b 100644
+--- a/packages/SystemUI/src/com/android/systemui/BatteryMeterView.java
++++ b/packages/SystemUI/src/com/android/systemui/BatteryMeterView.java
+@@ -391,6 +391,14 @@ public class BatteryMeterView extends LinearLayout implements
+         if (mBatteryPercentView != null) {
+             if (mShowPercentMode == MODE_ESTIMATE && !mCharging) {
+                 mBatteryController.getEstimatedTimeRemainingString((String estimate) -> {
++                    // hws10101u: this callback is asynchronous.  updateShowPercent()
++                    // can remove and null mBatteryPercentView while the request is
++                    // still in flight (battery-unknown transition at boot, battery
++                    // style or percent-mode change), and the null dereference used
++                    // to kill SystemUI's main thread.
++                    if (mBatteryPercentView == null) {
++                        return;
++                    }
+                     if (estimate != null) {
+                         mBatteryPercentView.setText(estimate);
+                         setContentDescription(getContext().getString(
+@@ -411,6 +419,10 @@ public class BatteryMeterView extends LinearLayout implements
+     }
+ 
+     private void setPercentTextAtCurrentLevel() {
++        // hws10101u: same asynchronous race - the percent view may already be gone.
++        if (mBatteryPercentView == null) {
++            return;
++        }
+         mBatteryPercentView.setText(
+                 NumberFormat.getPercentInstance().format(mLevel / 100f));
+         setContentDescription(
+diff --git a/services/core/java/com/android/server/am/ActiveServices.java b/services/core/java/com/android/server/am/ActiveServices.java
+index 7fcf2dc7..b39b518f 100644
+--- a/services/core/java/com/android/server/am/ActiveServices.java
++++ b/services/core/java/com/android/server/am/ActiveServices.java
+@@ -141,10 +141,15 @@ public final class ActiveServices {
+     private static final int DEBUG_FGS_ENFORCE_TYPE = 1;
+ 
+     // How long we wait for a service to finish executing.
+-    static final int SERVICE_TIMEOUT = 20*1000;
++    // hws10101u: raised from 20s for bring-up. The Hi3620 runs Android 11 on
++    // the bootloader CPU clock (this kernel has no MCU DVFS driver), so
++    // SystemUI's SystemUIService/KeyguardService onCreate legitimately needs
++    // longer than the stock 20s and otherwise loops through ANR -> kill ->
++    // restart and never lets the UI come up.
++    static final int SERVICE_TIMEOUT = 120*1000;
+ 
+     // How long we wait for a service to finish executing.
+-    static final int SERVICE_BACKGROUND_TIMEOUT = SERVICE_TIMEOUT * 10;
++    static final int SERVICE_BACKGROUND_TIMEOUT = 200*1000;
+ 
+     // How long the startForegroundService() grace period is to get around to
+     // calling startForeground() before we ANR + stop it.

@@ -1,0 +1,12 @@
+# CWM/fs_mgr 使用的 recovery fstab
+# 格式: <blk_device> <mount_point> <fs_type> <mount_flags> <fs_mgr_flags>
+# 注意: fs_mgr 只认 noatime/noexec/nosuid/nodev/nodiratime/ro/rw/defaults 等,
+#       barrier=1 之类会直接导致整份表解析失败
+
+/dev/block/mmcblk0p11   /boot       emmc   defaults              defaults
+/dev/block/mmcblk0p10   /recovery   emmc   defaults              defaults
+/dev/block/mmcblk0p4    /misc       emmc   defaults              defaults
+/dev/block/mmcblk0p16   /system     ext4   ro                    wait
+/dev/block/mmcblk0p15   /cache      ext4   nosuid,nodev          wait
+/dev/block/mmcblk0p22   /data       ext4   nosuid,nodev,noatime  wait
+/dev/block/mmcblk1p1    /sdcard     vfat   nosuid,nodev          wait

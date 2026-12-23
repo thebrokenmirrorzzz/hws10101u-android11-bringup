@@ -1,0 +1,31 @@
+// hws10101u EGL/gallium smoke test (offscreen, no gralloc needed).
+cc_binary {
+    name: "hws_etnaviv_smoke",
+    srcs: ["etnaviv_smoke.cpp"],
+    vendor: true,
+    cflags: ["-Wall", "-Wno-unused-parameter"],
+    shared_libs: ["libdl"],
+}
+
+// hws10101u GPU path test: constant quad, CPU texture, dma-buf EGLImage
+// texture and clear-into-dma-buf-FBO with CPU readback. Used to tell the
+// "draw produces black" case apart from the "tiled->linear resolve missing"
+// case on the black-screen bring-up.
+cc_binary {
+    name: "hws_gpu_path_test",
+    srcs: ["gpu_path_test.cpp"],
+    vendor: true,
+    cflags: ["-Wall", "-Wno-unused-parameter", "-Wno-unused-variable"],
+    shared_libs: ["libdl"],
+}
+
+// hws10101u GPU fill-rate benchmark: distinguishes "the GPU is really running
+// at 480 MHz" from "the DVFS request register reads back right but the core
+// runs at the 58 MHz bootloader profile".  Prints Mpix/s to /dev/kmsg.
+cc_binary {
+    name: "hws_gpu_fill_bench",
+    srcs: ["gpu_fill_bench.cpp"],
+    vendor: true,
+    cflags: ["-Wall", "-Wno-unused-parameter", "-Wno-unused-variable"],
+    shared_libs: ["libdl"],
+}

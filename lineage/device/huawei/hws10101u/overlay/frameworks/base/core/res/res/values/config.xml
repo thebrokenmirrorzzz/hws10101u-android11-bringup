@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  hws10101u 2026-12-03: 这台平板没有可用的实体 Home/Back 键，但 AOSP 的
+  framework 默认 config_showNavigationBar=false（把导航交给实体键）。
+  打开后 WindowManager 显示屏幕内导航栏（默认三键），Settings 里的
+  "System navigation"（三键/手势）也随之出现。
+-->
+<resources>
+    <bool name="config_showNavigationBar">true</bool>
+</resources>

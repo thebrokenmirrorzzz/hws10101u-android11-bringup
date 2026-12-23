@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  hws10101u 2026-12-03: 这台平板没有可用的实体 Home/Back 键，但 AOSP 的
+  framework 默认 config_showNavigationBar=false（把导航交给实体键）。
+  结果就是：屏幕上没有三大金刚键，Settings 里"系统导航方式"（三键/手势）
+  也整体不可用。
+
+  打开这个开关后：
+    * WindowManager 显示屏幕内导航栏，默认 config_navBarInteractionMode=0
+      （三键：返回/主页/最近任务）；
+    * Settings > System > Gestures > "System navigation" 出现，可在
+      三键/两键/全面屏手势之间切换（对应的 NavigationBarMode* RRO 包镜像里
+      已经存在）。
+-->
+<resources>
+    <bool name="config_showNavigationBar">true</bool>
+</resources>

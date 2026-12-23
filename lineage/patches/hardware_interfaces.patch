@@ -1,0 +1,127 @@
+diff --git a/audio/common/all-versions/default/service/service.cpp b/audio/common/all-versions/default/service/service.cpp
+index 147d062..d105c27 100644
+--- a/audio/common/all-versions/default/service/service.cpp
++++ b/audio/common/all-versions/default/service/service.cpp
+@@ -62,22 +62,36 @@ int main(int /* argc */, char* /* argv */ []) {
+     // clang-format off
+     const std::vector<InterfacesList> mandatoryInterfaces = {
+         {
++            // hws10101u 2026-12-02: try 2.0 first.  registerPassthroughService-
++            // Implementation() walks this list in order and keeps the first
++            // version that loads, and the system image ships a half-ported
++            // android.hardware.audio@6.0-impl.so whose load aborts the whole
++            // service - after which audioserver has no IDevicesFactory and
++            // SIGSEGVs on the null pointer, hanging system_server's AudioService
++            // start long enough for the watchdog to kill it.
++            // Only the 2.0 passthrough impl over the stub primary HAL is real
++            // on this board, so it goes first.
+             "Audio Core API",
++            "android.hardware.audio@2.0::IDevicesFactory",
+             "android.hardware.audio@6.0::IDevicesFactory",
+             "android.hardware.audio@5.0::IDevicesFactory",
+-            "android.hardware.audio@4.0::IDevicesFactory",
+-            "android.hardware.audio@2.0::IDevicesFactory"
+-        },
++            "android.hardware.audio@4.0::IDevicesFactory"
++        }
++    };
++
++    const std::vector<InterfacesList> optionalInterfaces = {
+         {
++            // hws10101u: the tree ships no android.hardware.audio.effect@*-impl
++            // and effects are fatal here by default, which aborted the whole
++            // audio HAL service before the core factory could stay registered
++            // (audioserver then SIGSEGVs on the null DevicesFactoryHal).
++            // Register effects only when an impl exists.
+             "Audio Effect API",
+             "android.hardware.audio.effect@6.0::IEffectsFactory",
+             "android.hardware.audio.effect@5.0::IEffectsFactory",
+             "android.hardware.audio.effect@4.0::IEffectsFactory",
+             "android.hardware.audio.effect@2.0::IEffectsFactory",
+-        }
+-    };
+-
+-    const std::vector<InterfacesList> optionalInterfaces = {
++        },
+         {
+             "Soundtrigger API",
+             "android.hardware.soundtrigger@2.3::ISoundTriggerHw",
+diff --git a/graphics/composer/2.1/utils/hwc2onfbadapter/HWC2OnFbAdapter.cpp b/graphics/composer/2.1/utils/hwc2onfbadapter/HWC2OnFbAdapter.cpp
+index 0f50577..0942abf 100644
+--- a/graphics/composer/2.1/utils/hwc2onfbadapter/HWC2OnFbAdapter.cpp
++++ b/graphics/composer/2.1/utils/hwc2onfbadapter/HWC2OnFbAdapter.cpp
+@@ -21,6 +21,9 @@
+ #include "hwc2onfbadapter/HWC2OnFbAdapter.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <thread>
+ #include <type_traits>
+ 
+ #include <inttypes.h>
+@@ -48,14 +51,39 @@ void dumpHook(hwc2_device_t* device, uint32_t* outSize, char* outBuffer) {
+     }
+ }
+ 
++// hws10101u: SurfaceFlinger discards hotplug events whose sequenceId predates
++// its mComposerSequenceId, and this adapter only sends CONNECTED synchronously
++// from registerCallbackHook -- i.e. before SF bumps the sequence in
++// setConfiguration(). The display then stays "disconnected" forever, the
++// scheduler never ticks, and the boot animation advances once every ~30s.
++// Re-send CONNECTED for a few seconds from a helper thread, which is how a
++// real HWC2 device reports hotplug anyway.
++std::atomic<HWC2_PFN_HOTPLUG> gHotplugFn{nullptr};
++std::atomic<hwc2_callback_data_t> gHotplugData{nullptr};
++
++void RepeatHotplugConnection() {
++    for (int i = 0; i < 10; ++i) {
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++        HWC2_PFN_HOTPLUG fn = gHotplugFn.load();
++        hwc2_callback_data_t data = gHotplugData.load();
++        if (fn != nullptr && data != nullptr) {
++            fn(data, HWC2OnFbAdapter::getDisplayId(), HWC2_CONNECTION_CONNECTED);
++        }
++    }
++}
++
+ int32_t registerCallbackHook(hwc2_device_t* device, int32_t descriptor,
+                              hwc2_callback_data_t callbackData, hwc2_function_pointer_t pointer) {
+     auto& adapter = HWC2OnFbAdapter::cast(device);
+     switch (descriptor) {
+         case HWC2_CALLBACK_HOTPLUG:
++            gHotplugFn.store(reinterpret_cast<HWC2_PFN_HOTPLUG>(pointer));
++            gHotplugData.store(pointer != nullptr ? callbackData : nullptr);
+             if (pointer) {
+                 reinterpret_cast<HWC2_PFN_HOTPLUG>(pointer)(callbackData, adapter.getDisplayId(),
+                                                             HWC2_CONNECTION_CONNECTED);
++                static std::once_flag once;
++                std::call_once(once, [] { std::thread(RepeatHotplugConnection).detach(); });
+             }
+             break;
+         case HWC2_CALLBACK_REFRESH:
+diff --git a/graphics/mapper/2.0/default/Android.bp b/graphics/mapper/2.0/default/Android.bp
+index 4f64184..69124f2 100644
+--- a/graphics/mapper/2.0/default/Android.bp
++++ b/graphics/mapper/2.0/default/Android.bp
+@@ -34,3 +34,20 @@ cc_library_shared {
+     ],
+     cflags: ["-DLOG_TAG=\"MapperHal\""],
+ }
++
++// hws10101u: service binary that registers the passthrough mapper as
++// android.hardware.graphics.mapper@2.0::IMapper/default.
++cc_binary {
++    name: "android.hardware.graphics.mapper@2.0-service",
++    defaults: ["hidl_defaults"],
++    proprietary: true,
++    relative_install_path: "hw",
++    srcs: ["service.cpp"],
++    init_rc: ["android.hardware.graphics.mapper@2.0-service.rc"],
++    shared_libs: [
++        "android.hardware.graphics.mapper@2.0",
++        "libhidlbase",
++        "liblog",
++        "libutils",
++    ],
++}

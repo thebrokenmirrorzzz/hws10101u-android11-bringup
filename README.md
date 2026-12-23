@@ -22,6 +22,18 @@
 | `kbuild/` | 构建脚本：最新 `build-ack54-los18-v372.sh`、全部历史构建脚本（tar.gz）、探针、刷机脚本、构建 helper |
 | `tools/` | Windows 侧工具脚本：串口监听、镜像构建/修改脚本、flash 脚本、`make-v*.py` 等 |
 | `images/` | 镜像清单与 SHA256（镜像本体放在 GitHub Release：见下） |
+| `archive/` | 完整归档清单：原厂 3.0.8 内核、原厂包提取物、blob、工作树（Release `archive-2026-12-23`） |
+
+## 完整归档（原厂材料 + 工作树）
+
+本地工作区/WSL 在 2026-12-23 清理，全部非公开材料已归档到第二个 Release：
+
+**https://github.com/thebrokenmirrorzzz/hws10101u-android11-bringup/releases/tag/archive-2026-12-23**
+
+- 原厂开源 3.0.8 内核（s10-101x 含 .git、s10fhd）
+- 原厂固件包提取物（Extract Rom）、设备分区 dump / GPT / `HuaweiUpdateExtractor`、`vendor-blobs`
+- 改过的 ACK 5.4.301 完整内核树 + 构建产物、s10 构建产物、CM11/CM13 参考产物、kbuild 顶层脚本、platform-tool 遗留镜像
+- 清单见 [`archive/README.md`](archive/README.md)，还原步骤见 [`docs/RESTORE.md`](docs/RESTORE.md)
 
 ## 镜像成果
 

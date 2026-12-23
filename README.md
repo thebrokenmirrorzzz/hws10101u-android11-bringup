@@ -36,6 +36,7 @@
 - `boot-ack54-los18-v287.img` — HWC 叠加不花屏（停靠帧缓冲修复）
 - `boot-ack54-los18-v240.img` — 零拷贝上屏 + 颜色正常
 - `cache-payload17.img` — p15 cache payload（gfx overlay 源）
+- `system-raw-v343.img` — p16 system 原始 ext4 镜像（1.5 GiB，2026-12-04 构建，最后刷入 p16 的版本）
 
 各镜像的说明和 SHA256 见 [`images/README.md`](images/README.md) 与 `images/SHA256SUMS.txt`。
 

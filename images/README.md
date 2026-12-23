@@ -23,9 +23,14 @@
 | --- | --- |
 | `cache-payload17.img` | 2026-12-04 构建的 p15 payload（gfx overlay 源，含 Mesa/etnaviv/gralloc/mapper 等）。走 Recovery adb 分块写，见 `../kbuild/flash-p15-payload17.sh` |
 
+## 系统镜像（p16，2 GiB 分区）
+
+| 文件 | 说明 |
+| --- | --- |
+| `system-raw-v343.img` | 2026-12-04 构建的 LineageOS 18.1 system 原始 ext4 镜像（1.5 GiB，1,610,612,736 B）。这是最后一次刷入 p16 的版本，走 Recovery adb 分块写（`../kbuild/flash-raw-p16.sh`） |
+
 ## 未上传的镜像
 
-- `system-raw-v343.img`（1.5 GiB）与 `out/.../system.img`（1.1 GiB）——完整 LineageOS 18.1 系统镜像，太大未上传；
-  需要时可在本地 `~/lineage18.1/out/target/product/hws10101u/` 与 `~/kbuild/` 找到。
+- `out/target/product/hws10101u/system.img`（1.08 GiB，Android sparse 格式，即上面 system-raw-v343.img 的 sparse 版本）——本地已有，可用 `simg2img` 互相转换。
 - 其余 v1–v372 的 280 多个 boot 镜像（共约 2 GiB）：只挑了里程碑，其余在本地
   `platform-tool/k319/` 与 `~/kbuild/kack54-out-v73/`。

@@ -93,6 +93,7 @@ bash build-ack54-los18-v372.sh
 | `kbuild-top-files.tar.gz` | `~/kbuild/` 顶层文件 | 所有脚本 / 日志 / py helper（不含大镜像） |
 | `platform-tool-legacy.tar.gz` | `platform-tool/`（除 k319 / los18.1-early-boot） | 3.18/CM13 时代镜像、cm13/、dev_backup_tmp/、gfx-payload/、vendor/ |
 | `k319-text-logs.tar.gz` | `k319/` 文本 | k319 README、SHA256SUMS、各版本 boot log |
+| `workspace-logs-and-misc.tar.gz` | 根目录日志/截图 + early-boot 文本 + 家目录构建日志 | 串口抓包 `capture-*.txt`、logcat、anr、截图等 199 个文件 + patches |
 | `ARCHIVE-SHA256SUMS.txt` | — | 校验 |
 
 ## 7. 没有上传、需要重新获取的

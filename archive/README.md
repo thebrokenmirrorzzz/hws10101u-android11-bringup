@@ -20,6 +20,7 @@
 | `kbuild-top-files.tar.gz` | 26 MB | `~/kbuild/` 顶层 | 全部脚本 / 日志 / py helper（不含大镜像；`build-ack54-los18-v*.sh` 等） |
 | `platform-tool-legacy.tar.gz` | 858 MB | `platform-tool/`（除 k319、los18.1-early-boot） | 3.18/CM13 时代镜像、`cm13/`、`dev_backup_tmp/`、`gfx-payload/`、`vendor/`、`adb/fastboot/apktool` 等 |
 | `k319-text-logs.tar.gz` | 1.5 MB | `k319/` | k319 README、SHA256SUMS、各版本 boot log（`*.txt` / `*.log`） |
+| `workspace-logs-and-misc.tar.gz` | 21 MB | 三部分 | 工作区根目录非镜像文件（`capture-*.txt`、`logcat_*.txt`、anr、截图等 199 个）+ `los18.1-early-boot` 文本/patches + 家目录构建日志 |
 | `ARCHIVE-SHA256SUMS.txt` | — | — | 以上全部 tar.gz 的 SHA256（同 `archive/ARCHIVE-SHA256SUMS.txt`） |
 
 ## 未上传（公开或可重建）
@@ -29,6 +30,6 @@
 - `linux-3.18.140.tar.xz` / `linux-4.19.tar.xz`（公开）
 - `platform-tool/k319` 里 280+ 个中间 boot 镜像与旧 cache payload、`los18.1-early-boot`（7.7G 的 4.19 早期镜像）、
   `kack54-out-v67..72`、`early-boot-v30` 构建目录
-- 串口抓包日志 `capture-*.txt` / `logcat_*.txt`
+- `~/lineage18.1/out` 与 `~/kbuild/kack54-out-v73` 的 `.o` 目标文件
 
 还原步骤见 [`../docs/RESTORE.md`](../docs/RESTORE.md)。
